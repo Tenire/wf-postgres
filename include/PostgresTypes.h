@@ -3,6 +3,7 @@
 
 #include <string>
 #include <stdint.h>
+#include <utility>
 
 namespace wfpg {
 namespace protocol {
@@ -16,6 +17,8 @@ struct PostgresParameter {
     PostgresParameter() : is_null(true), format(0), type_oid(0) {}
     PostgresParameter(const std::string& val, int fmt = 0, int32_t oid = 0) 
         : is_null(false), format(fmt), type_oid(oid), data(val) {}
+    PostgresParameter(std::string&& val, int fmt = 0, int32_t oid = 0)
+        : is_null(false), format(fmt), type_oid(oid), data(std::move(val)) {}
 };
 
 struct PostgresError {
@@ -65,15 +68,25 @@ namespace PostgresOid {
     const int32_t NUMERIC = 1700;
     const int32_t UUID = 2950;
     const int32_t JSONB = 3802;
+    const int32_t JSON_ARRAY = 199;
     const int32_t BOOL_ARRAY = 1000;
     const int32_t BYTEA_ARRAY = 1001;
+    const int32_t CHAR_ARRAY = 1002;
+    const int32_t NAME_ARRAY = 1003;
     const int32_t INT2_ARRAY = 1005;
     const int32_t INT4_ARRAY = 1007;
     const int32_t TEXT_ARRAY = 1009;
+    const int32_t BPCHAR_ARRAY = 1014;
     const int32_t VARCHAR_ARRAY = 1015;
     const int32_t INT8_ARRAY = 1016;
     const int32_t FLOAT4_ARRAY = 1021;
     const int32_t FLOAT8_ARRAY = 1022;
+    const int32_t OID_ARRAY = 1028;
+    const int32_t TIMESTAMP_ARRAY = 1115;
+    const int32_t DATE_ARRAY = 1182;
+    const int32_t TIME_ARRAY = 1183;
+    const int32_t TIMESTAMPTZ_ARRAY = 1185;
+    const int32_t NUMERIC_ARRAY = 1231;
     const int32_t UUID_ARRAY = 2951;
     const int32_t JSONB_ARRAY = 3807;
 }

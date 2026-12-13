@@ -15,7 +15,12 @@
 #include "PostgresValue.h"
 
 using PostgresResultCursor = wfpg::protocol::PostgresResultCursor;
-using PostgresCell = wfpg::protocol::PostgresCell;
+using PostgresResult = wfpg::protocol::PostgresResult;
+using PostgresCellView = wfpg::protocol::PostgresCellView;
+using PostgresRowView = wfpg::protocol::PostgresRowView;
+using PostgresRow = wfpg::protocol::PostgresRow;
+using PostgresArray = wfpg::protocol::PostgresArray;
+using PostgresFetch = wfpg::protocol::PostgresFetch;
 using PostgresParameter = wfpg::protocol::PostgresParameter;
 using PostgresError = wfpg::protocol::PostgresError;
 using WFPostgresTask = wfpg::WFPostgresTask;

@@ -30,17 +30,6 @@ public:
     static WFPostgresTask *create_cancel_task(WFPostgresTask *query_task,
                                               postgres_callback_t callback);
 
-protected:
-    friend class WFPostgresConnection;
-    static WFPostgresTask *create_cancel_task(const ParsedURI& uri,
-                                              int32_t pid,
-                                              const std::string& secret_data,
-                                              int retry_max,
-                                              postgres_callback_t callback);
-
-    static WFPostgresTask *create_disconnect_task(const ParsedURI& uri,
-                                                  int retry_max,
-                                                  postgres_callback_t callback);
 };
 } // namespace wfpg
 

@@ -15,7 +15,7 @@ bool PostgresStream::next_frame(PostgresFrame *frame, bool is_startup) {
     if (is_startup) {
         if (available < 4) return false;
         uint32_t len = PostgresWireUtil::read_uint32((const uint8_t*)buf_ptr + cursor_);
-        if (available < len) return false;
+        if (len < 4 || available < len) return false;
         
         frame->type = 0;
         frame->payload = (const uint8_t*)buf_ptr + cursor_ + 4;
@@ -31,9 +31,7 @@ bool PostgresStream::next_frame(PostgresFrame *frame, bool is_startup) {
     char type = buf_ptr[cursor_];
     uint32_t len = PostgresWireUtil::read_uint32((const uint8_t*)buf_ptr + cursor_ + 1);
 
-    if (len < 4) {
-        // Invalid length, but we should safely return it as a malformed frame 
-        // to let the parser or response object handle the error.
+    if (len < 4 || len > INT32_MAX) {
         frame->type = type;
         frame->payload = nullptr;
         frame->payload_size = 0;
@@ -42,7 +40,7 @@ bool PostgresStream::next_frame(PostgresFrame *frame, bool is_startup) {
         return true;
     }
 
-    if (available < 1 + len) return false;
+    if (available - 1 < len) return false;
 
     frame->type = type;
     frame->payload = (const uint8_t*)buf_ptr + cursor_ + 5;

@@ -1,168 +1,138 @@
-#include <errno.h>
-#include <stdlib.h>
-#include <string.h>
-#include <string>
-#include <utility>
-#include "workflow/URIParser.h"
-#include <openssl/x509v3.h>
 #include "WFPostgresConnection.h"
-#include "PostgresSSLMessage.h"
-#include "workflow/StringUtil.h"
-#include "WFPostgresError.h"
-#include <algorithm>
-#include <map>
+#include "PostgresSession.h"
+#include <cerrno>
+#include <cstring>
+#include <unordered_map>
 
 namespace wfpg {
+namespace protocol {
 
-namespace {
-
-static void parse_query(const char* query, std::map<std::string, std::string>& query_map) {
-    if (!query) return;
-    auto orig_map = URIParser::split_query(query);
-    for (auto& kv : orig_map) {
-        std::string key = kv.first;
-        std::transform(key.begin(), key.end(), key.begin(), ::tolower);
-        StringUtil::url_decode(kv.second);
-        query_map[key] = kv.second;
-    }
-}
-
-static bool is_ssl_required(const ParsedURI& uri, const std::map<std::string, std::string>& query_map) {
-    if (uri.scheme && strcasecmp(uri.scheme, "postgresqls") == 0) {
-        return true;
-    }
-    auto it = query_map.find("sslmode");
-    if (it != query_map.end() && (it->second == "require" || it->second == "verify-ca" || it->second == "verify-full")) {
-        return true;
-    }
-    return false;
-}
-
-static bool setup_ssl_ctx(SSL_CTX*& ssl_ctx, bool& owns_ssl_ctx, const ParsedURI& uri, const std::map<std::string, std::string>& query_map, bool default_verify_none, int& state, int& error) {
-    auto sslmode_it = query_map.find("sslmode");
-    bool verify_peer = (sslmode_it != query_map.end() && (sslmode_it->second == "verify-full" || sslmode_it->second == "verify-ca"));
-    
-    if (verify_peer || default_verify_none) {
-        ssl_ctx = SSL_CTX_new(TLS_client_method());
-        if (!ssl_ctx) {
-            state = WFT_STATE_TASK_ERROR;
-            error = WFT_ERR_POSTGRES_SSL_INIT_FAILED;
-            return false;
-        }
-        owns_ssl_ctx = true;
-
-        if (verify_peer) {
-            SSL_CTX_set_verify(ssl_ctx, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, NULL);
-            if (sslmode_it->second == "verify-full" && uri.host) {
-                X509_VERIFY_PARAM *param = SSL_CTX_get0_param(ssl_ctx);
-                X509_VERIFY_PARAM_set_hostflags(param, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
+std::shared_ptr<SessionState> SessionState::acquire(const std::string& key) {
+    static std::mutex mutex;
+    static std::unordered_map<std::string, std::shared_ptr<SessionState>> sessions;
+    static size_t next_sweep = 64;
+    std::lock_guard<std::mutex> guard(mutex);
+    if (sessions.size() >= next_sweep) {
+        for (auto it = sessions.begin(); it != sessions.end();) {
+            const auto& session = it->second;
+            bool unused = false;
+            if (session.use_count() == 1) {
+                std::lock_guard<std::mutex> state_lock(session->mutex);
+                unused = session->continuity == Continuity::New || session->continuity == Continuity::Idle;
             }
-            auto sslrootcert_it = query_map.find("sslrootcert");
-            if (sslrootcert_it != query_map.end()) {
-                if (SSL_CTX_load_verify_locations(ssl_ctx, sslrootcert_it->second.c_str(), NULL) != 1) {
-                    SSL_CTX_free(ssl_ctx);
-                    ssl_ctx = nullptr;
-                    owns_ssl_ctx = false;
-                    state = WFT_STATE_TASK_ERROR;
-                    error = WFT_ERR_POSTGRES_SSL_CERT_FAILED;
-                    return false;
-                }
-            }
-        } else if (default_verify_none) {
-            SSL_CTX_set_verify(ssl_ctx, SSL_VERIFY_NONE, NULL);
+            if (unused) it = sessions.erase(it);
+            else ++it;
         }
+        next_sweep = sessions.size() + 64;
     }
-    return true;
+    auto& ptr = sessions[key];
+    if (!ptr) ptr = std::make_shared<SessionState>();
+    return ptr;
 }
 
-} // namespace
+void SessionState::reset() {
+    continuity = Continuity::New;
+    transaction = 'I';
+    physical_id = 0;
+    pid = 0;
+    peer_len = 0;
+    secret.clear();
+    pending.reset();
+    failure = PostgresError();
+}
 
-int WFPostgresConnection::init(const std::string& url, SSL_CTX *ssl_ctx)
-{
-    std::string query;
+} // namespace protocol
+
+int WFPostgresConnection::init(const std::string& url, SSL_CTX *custom) {
     ParsedURI uri;
-
-    if (URIParser::parse(url, uri) >= 0)
-    {
-        if (uri.query)
-        {
-            query = uri.query;
-            query += '&';
-        }
-
-        std::map<std::string, std::string> query_map;
-        parse_query(uri.query, query_map);
-        bool is_ssl = is_ssl_required(uri, query_map);
-
-        if (ssl_ctx) {
-            this->ssl_ctx = ssl_ctx;
-            this->owns_ssl_ctx = false;
-        } else {
-            if (is_ssl) {
-                int state = 0, error = 0;
-                if (!setup_ssl_ctx(this->ssl_ctx, this->owns_ssl_ctx, uri, query_map, true, state, error)) {
-                    errno = EINVAL;
-                    return -1;
-                }
-            }
-        }
-
-        query += "transaction=INTERNAL_CONN_ID_" + std::to_string(this->id);
-        free(uri.query);
-        uri.query = strdup(query.c_str());
-        if (uri.query)
-        {
-            this->uri = std::move(uri);
-            return 0;
-        }
-    }
-    else if (uri.state == URI_STATE_INVALID)
+    if (URIParser::parse(url, uri) < 0) {
         errno = EINVAL;
-
-    return -1;
+        return -1;
+    }
+    std::string query = uri.query ? uri.query : "";
+    if (!query.empty()) query += '&';
+    query += "transaction=INTERNAL_CONN_ID_" + std::to_string(id_);
+    free(uri.query);
+    uri.query = strdup(query.c_str());
+    if (!uri.query) return -1;
+    int error = 0;
+    auto config = protocol::PostgresConfig::create(uri, custom, error);
+    if (!config) {
+        errno = EINVAL;
+        return -1;
+    }
+    session_ = protocol::SessionState::acquire(config->info);
+    config_ = std::move(config);
+    uri_ = std::move(uri);
+    return 0;
 }
 
-WFPostgresTask *WFPostgresConnection::create_query_task(const std::string& query,
-                                            postgres_callback_t callback)
-{
-    WFPostgresTask *task = WFPostgresTaskFactory::create_postgres_task(this->uri, 0, std::move(callback));
-    this->set_ssl_ctx(task);
-    protocol::postgres_task_set_connection_handle(task, this);
+void WFPostgresConnection::deinit() {
+    session_.reset();
+    config_.reset();
+    uri_ = ParsedURI();
+}
+
+WFPostgresTask *WFPostgresConnection::create_query_task(const std::string& query, postgres_callback_t cb) {
+    auto *task = protocol::make_task(uri_, config_, session_, 0, std::move(cb));
     task->get_req()->set_query(query);
     return task;
 }
 
 WFPostgresTask *WFPostgresConnection::create_query_task(const std::string& query,
-                                            const std::vector<protocol::PostgresParameter>& params,
-                                            postgres_callback_t callback)
-{
-    WFPostgresTask *task = WFPostgresTaskFactory::create_postgres_task(this->uri, 0, std::move(callback));
-    this->set_ssl_ctx(task);
-    protocol::postgres_task_set_connection_handle(task, this);
+        const std::vector<protocol::PostgresParameter>& params, postgres_callback_t cb) {
+    auto *task = protocol::make_task(uri_, config_, session_, 0, std::move(cb));
     task->get_req()->set_query(query, params);
     return task;
 }
 
-WFPostgresTask *WFPostgresConnection::create_disconnect_task(postgres_callback_t callback)
-{
-    WFPostgresTask *task =
-        WFPostgresTaskFactory::create_disconnect_task(this->uri, 0, std::move(callback));
-    this->set_ssl_ctx(task);
-    protocol::postgres_task_set_connection_handle(task, this);
+WFPostgresTask *WFPostgresConnection::create_notify_task(int timeout_ms, postgres_callback_t cb) {
+    auto *task = protocol::make_task(uri_, config_, session_, 0, std::move(cb));
+    task->get_req()->set_wait_notification(true);
+    task->set_receive_timeout(timeout_ms);
+    task->set_watch_timeout(timeout_ms);
     return task;
 }
 
-WFPostgresTask *WFPostgresConnection::create_cancel_task(postgres_callback_t callback)
-{
-    WFPostgresTask *task = WFPostgresTaskFactory::create_cancel_task(
-        this->uri, this->backend_pid_, this->backend_secret_data_, 0, std::move(callback));
-    this->set_ssl_ctx(task);
+WFPostgresTask *WFPostgresConnection::create_disconnect_task(postgres_callback_t cb) {
+    auto *task = protocol::make_task(uri_, config_, session_, 0, std::move(cb));
+    task->get_req()->set_disconnect();
+    task->set_keep_alive(0);
     return task;
 }
 
-void WFPostgresConnection::set_ssl_ctx(WFPostgresTask *task) const
-{
-    protocol::postgres_task_set_ssl_ctx(task, this->ssl_ctx);
+WFPostgresTask *WFPostgresConnection::create_cancel_task(postgres_callback_t cb) {
+    return protocol::make_task(uri_, config_, session_, 0, std::move(cb), true);
+}
+
+char WFPostgresConnection::get_last_transaction_state() const {
+    if (!session_) return 'I';
+    std::lock_guard<std::mutex> guard(session_->mutex);
+    return session_->transaction;
+}
+
+bool WFPostgresConnection::outcome_unknown() const {
+    if (!session_) return false;
+    std::lock_guard<std::mutex> guard(session_->mutex);
+    return session_->continuity == protocol::SessionState::Continuity::Unknown;
+}
+
+protocol::PostgresError WFPostgresConnection::get_transaction_error() const {
+    if (!session_) return {};
+    std::lock_guard<std::mutex> guard(session_->mutex);
+    return session_->failure;
+}
+
+int32_t WFPostgresConnection::get_backend_pid() const {
+    if (!session_) return 0;
+    std::lock_guard<std::mutex> guard(session_->mutex);
+    return session_->pid;
+}
+
+std::string WFPostgresConnection::get_backend_secret_data() const {
+    if (!session_) return {};
+    std::lock_guard<std::mutex> guard(session_->mutex);
+    return session_->secret;
 }
 
 } // namespace wfpg

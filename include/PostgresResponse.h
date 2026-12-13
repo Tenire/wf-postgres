@@ -4,6 +4,8 @@
 #include <string>
 #include <vector>
 #include <map>
+#include <memory>
+#include <functional>
 #include "workflow/ProtocolMessage.h"
 #include "PostgresTypes.h"
 
@@ -18,9 +20,7 @@ class PostgresResponse : public ::protocol::ProtocolMessage
 {
     friend class PostgresAuth;
 public:
-    PostgresResponse() : is_startup_(false), is_error_(false), is_copy_in_(false), is_copy_out_(false),
-                         backend_pid_(0), backend_secret_key_(0), transaction_state_('I'),
-                         notify_mode_(false), negotiated_protocol_version_(0), cursor_(0), internal_error_(0) {}
+    PostgresResponse();
     virtual ~PostgresResponse();
     PostgresResponse(PostgresResponse&& other) noexcept;
     PostgresResponse& operator=(PostgresResponse&& other) noexcept;
@@ -41,7 +41,9 @@ public:
     int get_warning_count() const;
     
     std::vector<std::string> get_copy_data() const;
-    bool is_copy_done() const;
+    bool is_copy_done() const { return copy_done_; }
+    using CopySink = std::function<bool(const void *, size_t)>;
+    void set_copy_sink(CopySink sink, size_t max_frame_bytes);
 
     int32_t get_backend_pid() const { return backend_pid_; }
     const std::string& get_backend_secret_data() const { return backend_secret_data_; }
@@ -59,8 +61,6 @@ public:
     uint32_t get_negotiated_protocol_version() const { return negotiated_protocol_version_; }
     const std::vector<std::string>& get_negotiated_unsupported_options() const { return negotiated_unsupported_options_; }
 
-    void set_notify_mode(bool m) { notify_mode_ = m; }
-    bool get_notify_mode() const { return notify_mode_; }
 
     void set_internal_error(int error) { internal_error_ = error; }
     int get_internal_error() const { return internal_error_; }
@@ -72,6 +72,8 @@ public:
 
 protected:
     virtual int append(const void *buf, size_t *size) override;
+    void set_auth_continuation(std::unique_ptr<PostgresAuth> auth);
+    std::unique_ptr<PostgresAuth> take_auth_continuation();
 
 private:
     friend class ComplexPostgresTask;
@@ -87,30 +89,31 @@ private:
     const std::string& get_pass() const { return pass_; }
 
     // Internal Setters/Getters
-    void clear_buffer() {
-        buf_.clear();
-        cursor_ = 0;
-        is_error_ = false;
-        is_copy_in_ = false;
-        is_copy_out_ = false;
-        ready_for_query_ = false;
-        error_ = PostgresError();
-        negotiated_protocol_version_ = 0;
-        negotiated_unsupported_options_.clear();
-        internal_error_ = 0;
-        notices_.clear();
-        notifications_.clear();
-        parameters_.clear();
-    }
+    void clear_buffer();
 
     bool is_startup_error() const { return is_error_ && cursor_ > 0; }
 
 
+    struct ResultSet {
+        explicit ResultSet(size_t start) : begin(start), end(start) {}
+        size_t begin, end;
+        bool complete = false;
+        std::vector<PostgresField> fields;
+        std::string command;
+    };
+    std::vector<ResultSet> sets_;
+    bool index_result(char type, const uint8_t *payload, size_t size, size_t start);
+
+    struct CopyStream;
+    std::unique_ptr<CopyStream> copy_stream_;
+    bool copy_done_ = false;
+    int append_buffered(const void *data, size_t *size);
+    int reject_stream(int error, const char *message);
     std::string buf_;
     size_t cursor_;
     std::string user_;
     std::string pass_;
-    PostgresAuth* auth_ = nullptr;
+    std::unique_ptr<PostgresAuth> auth_;
     
 
 

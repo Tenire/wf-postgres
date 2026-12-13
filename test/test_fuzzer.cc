@@ -21,20 +21,25 @@ void fuzz_once(const std::string& data) {
     int ret = resp.append_public(data.data(), &append_size);
 
     if (ret == 1) {
-        wfpg::protocol::PostgresResultCursor cursor(&resp);
-        std::vector<wfpg::protocol::PostgresCell> row;
-        while (cursor.fetch_row(row)) {
-            for (const auto& cell : row) {
-                cell.as_string();
-                cell.as_int();
-                cell.as_double();
-                cell.as_bool();
-                cell.as_array();
+        using namespace wfpg::protocol;
+        PostgresResultCursor cursor(resp);
+        std::vector<PostgresCellView> row;
+        do {
+            while (cursor.fetch_row(row) == PostgresFetch::Row) {
+                for (const auto& cell : row) {
+                    std::string text;
+                    int64_t number;
+                    double real;
+                    bool flag;
+                    PostgresArray array;
+                    cell.try_get(text);
+                    cell.try_get(number);
+                    cell.try_get(real);
+                    cell.try_get(flag);
+                    cell.try_get(array);
+                }
             }
-        }
-        while (cursor.next_result_set()) {
-            while (cursor.fetch_row(row)) {}
-        }
+        } while (cursor.next_result_set());
     }
 }
 

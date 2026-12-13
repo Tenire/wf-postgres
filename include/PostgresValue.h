@@ -6,21 +6,43 @@
 #include <stdint.h>
 #include <chrono>
 #include <ctime>
+#include <cmath>
+#include <cstdio>
+#include <limits>
+#include <locale>
+#include <sstream>
+#include <cstring>
+#include <utility>
 #include "PostgresTypes.h"
 
 namespace wfpg {
 
 namespace detail {
-    inline std::string to_hex_bytea(const uint8_t* data, size_t len) {
-        static const char hex_digits[] = "0123456789abcdef";
-        std::string s;
-        s.reserve(2 + len * 2);
-        s.append("\\x");
-        for (size_t i = 0; i < len; ++i) {
-            s.push_back(hex_digits[(data[i] >> 4) & 0x0F]);
-            s.push_back(hex_digits[data[i] & 0x0F]);
+    template <typename T>
+    inline void write_real(std::ostream& out, T value) {
+        if (std::isnan(value)) out << "NaN";
+        else if (std::isinf(value)) out << (value < 0 ? "-Infinity" : "Infinity");
+        else out << value;
+    }
+
+    template <typename UInt>
+    inline std::string binary_integer(UInt value) {
+        char bytes[sizeof(UInt)];
+        for (size_t i = sizeof(UInt); i > 0; --i) {
+            bytes[i - 1] = static_cast<char>(value & 0xff);
+            value >>= 8;
         }
-        return s;
+        return std::string(bytes, sizeof(bytes));
+    }
+
+    template <typename UInt, typename Real>
+    inline std::string binary_real(Real value) {
+        static_assert(sizeof(UInt) == sizeof(Real) &&
+                      std::numeric_limits<Real>::is_iec559,
+                      "PostgreSQL binary reals require IEEE-754 representation");
+        UInt bits;
+        std::memcpy(&bits, &value, sizeof(bits));
+        return binary_integer(bits);
     }
 } // namespace detail
 
@@ -32,27 +54,27 @@ public:
 
     // Boolean
     PostgresValue(bool v)
-        : is_null_(false), type_oid_(protocol::PostgresOid::BOOL), data_(v ? "t" : "f") {}
+        : is_null_(false), type_oid_(protocol::PostgresOid::BOOL), format_(1), data_(1, v ? '\1' : '\0') {}
 
     // Integers
     PostgresValue(int16_t v)
-        : is_null_(false), type_oid_(protocol::PostgresOid::INT2), data_(std::to_string(v)) {}
+        : is_null_(false), type_oid_(protocol::PostgresOid::INT2), format_(1), data_(detail::binary_integer(static_cast<uint16_t>(v))) {}
     PostgresValue(int32_t v)
-        : is_null_(false), type_oid_(protocol::PostgresOid::INT4), data_(std::to_string(v)) {}
+        : is_null_(false), type_oid_(protocol::PostgresOid::INT4), format_(1), data_(detail::binary_integer(static_cast<uint32_t>(v))) {}
     PostgresValue(int64_t v)
-        : is_null_(false), type_oid_(protocol::PostgresOid::INT8), data_(std::to_string(v)) {}
+        : is_null_(false), type_oid_(protocol::PostgresOid::INT8), format_(1), data_(detail::binary_integer(static_cast<uint64_t>(v))) {}
     PostgresValue(uint16_t v)
-        : is_null_(false), type_oid_(protocol::PostgresOid::INT4), data_(std::to_string(v)) {}
+        : is_null_(false), type_oid_(protocol::PostgresOid::INT4), format_(1), data_(detail::binary_integer(static_cast<uint32_t>(v))) {}
     PostgresValue(uint32_t v)
-        : is_null_(false), type_oid_(protocol::PostgresOid::INT8), data_(std::to_string(v)) {}
+        : is_null_(false), type_oid_(protocol::PostgresOid::INT8), format_(1), data_(detail::binary_integer(static_cast<uint64_t>(v))) {}
     PostgresValue(uint64_t v)
         : is_null_(false), type_oid_(protocol::PostgresOid::NUMERIC), data_(std::to_string(v)) {}
 
     // Floating point
     PostgresValue(float v)
-        : is_null_(false), type_oid_(protocol::PostgresOid::FLOAT4), data_(std::to_string(v)) {}
+        : is_null_(false), type_oid_(protocol::PostgresOid::FLOAT4), format_(1), data_(detail::binary_real<uint32_t>(v)) {}
     PostgresValue(double v)
-        : is_null_(false), type_oid_(protocol::PostgresOid::FLOAT8), data_(std::to_string(v)) {}
+        : is_null_(false), type_oid_(protocol::PostgresOid::FLOAT8), format_(1), data_(detail::binary_real<uint64_t>(v)) {}
 
     // String / Text
     PostgresValue(const char* s)
@@ -64,15 +86,18 @@ public:
 
     // Bytea (Binary)
     PostgresValue(const std::vector<uint8_t>& bytes)
-        : is_null_(false), type_oid_(protocol::PostgresOid::BYTEA),
-          data_(detail::to_hex_bytea(bytes.data(), bytes.size())) {}
+        : is_null_(false), type_oid_(protocol::PostgresOid::BYTEA), format_(1) {
+        if (!bytes.empty())
+            data_.assign(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+    }
 
     static PostgresValue bytea(const void* data, size_t len) {
         PostgresValue v;
         v.is_null_ = (data == nullptr);
         v.type_oid_ = protocol::PostgresOid::BYTEA;
-        if (data && len > 0) {
-            v.data_ = detail::to_hex_bytea((const uint8_t*)data, len);
+        v.format_ = 1;
+        if (data) {
+            v.data_.assign(static_cast<const char*>(data), len);
         }
         return v;
     }
@@ -95,14 +120,15 @@ public:
         : is_null_(false), type_oid_(protocol::PostgresOid::TIMESTAMPTZ) {
         auto duration = tp.time_since_epoch();
         auto seconds = std::chrono::duration_cast<std::chrono::seconds>(duration);
-        auto micros = std::chrono::duration_cast<std::chrono::microseconds>(duration - seconds);
+        auto remainder = duration - seconds;
+        if (remainder < decltype(remainder)::zero()) {
+            seconds -= std::chrono::seconds(1);
+            remainder += std::chrono::seconds(1);
+        }
+        auto micros = std::chrono::duration_cast<std::chrono::microseconds>(remainder);
 
         int64_t sec_count = seconds.count();
         int64_t usec_count = micros.count();
-        if (usec_count < 0) {
-            usec_count += 1000000;
-            --sec_count;
-        }
 
         std::time_t tt = (std::time_t)sec_count;
         struct tm tm_val;
@@ -151,7 +177,16 @@ public:
 
     PostgresValue(const std::vector<double>& vec)
         : is_null_(false), type_oid_(protocol::PostgresOid::FLOAT8_ARRAY) {
-        data_ = format_array(vec);
+        std::ostringstream out;
+        out.imbue(std::locale::classic());
+        out.precision(std::numeric_limits<double>::max_digits10);
+        out << '{';
+        for (size_t i = 0; i < vec.size(); ++i) {
+            if (i > 0) out << ',';
+            detail::write_real(out, vec[i]);
+        }
+        out << '}';
+        data_ = out.str();
     }
 
     PostgresValue(const std::vector<std::string>& vec)
@@ -180,15 +215,16 @@ public:
     int32_t type_oid() const { return type_oid_; }
     const std::string& data() const { return data_; }
 
-    protocol::PostgresParameter to_parameter() const {
-        if (is_null_) {
-            protocol::PostgresParameter p;
-            p.is_null = true;
-            p.type_oid = type_oid_;
-            p.format = 0;
-            return p;
-        }
-        return protocol::PostgresParameter(data_, 0, type_oid_);
+    protocol::PostgresParameter to_parameter() const & {
+        protocol::PostgresParameter p(data_, format_, type_oid_);
+        p.is_null = is_null_;
+        return p;
+    }
+
+    protocol::PostgresParameter to_parameter() && {
+        protocol::PostgresParameter p(std::move(data_), format_, type_oid_);
+        p.is_null = is_null_;
+        return p;
     }
 
 private:
@@ -205,6 +241,7 @@ private:
 
     bool is_null_{true};
     int32_t type_oid_{0};
+    int format_{0};
     std::string data_;
 };
 

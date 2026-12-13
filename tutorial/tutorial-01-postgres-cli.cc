@@ -40,46 +40,22 @@ int main(int argc, char *argv[])
             std::cout << "Task success! Backend completed query." << std::endl;
             std::cout << "Response buffer size: " << resp->get_buf_size() << std::endl;
 
-            // Demonstrates zero-copy row iteration
-            PostgresResultCursor cursor(resp);
-            const auto& fields = cursor.get_fields();
-            for (const auto& field : fields) {
-                std::cout << field.name << "\t";
-            }
-            std::cout << "\n----------------------------------------\n";
-
-            std::vector<PostgresCell> row;
-            while (cursor.fetch_row(row)) {
-                for (const auto& cell : row) {
-                    if (cell.is_null()) {
-                        std::cout << "NULL\t";
-                    } else {
-                        if (cell.field()->type_oid == PostgresOid::INT4) {
-                            std::cout << cell.as_int() << "(int)\t";
-                        } else if (cell.field()->type_oid == PostgresOid::INT8) {
-                            std::cout << cell.as_bigint() << "(int8)\t";
-                        } else if (cell.field()->type_oid == PostgresOid::UUID) {
-                            std::cout << cell.as_uuid_string() << "(uuid)\t";
-                        } else if (cell.field()->type_oid == PostgresOid::FLOAT4) {
-                            std::cout << cell.as_float() << "(float4)\t";
-                        } else if (cell.field()->type_oid == PostgresOid::FLOAT8) {
-                            std::cout << cell.as_double() << "(float8)\t";
-                        } else if (cell.field()->type_oid == PostgresOid::TIMESTAMP ||
-                                   cell.field()->type_oid == PostgresOid::TIMESTAMPTZ) {
-                            std::cout << cell.as_datetime_string() << "(ts)\t";
-                        } else if (cell.field()->type_oid == PostgresOid::DATE) {
-                            std::cout << cell.as_date_string() << "(date)\t";
-                        } else if (cell.field()->type_oid == PostgresOid::JSON ||
-                                   cell.field()->type_oid == PostgresOid::JSONB) {
-                            std::cout << cell.as_jsonb_string() << "(json)\t";
-                        } else {
-                            std::cout << cell.as_string() << "\t";
-                        }
+            PostgresResultCursor cursor(*resp);
+            std::vector<PostgresCellView> row;
+            do {
+                for (const auto& field : cursor.get_fields()) std::cout << field.name << '\t';
+                std::cout << '\n';
+                while (cursor.fetch_row(row) == PostgresFetch::Row) {
+                    for (const auto& cell : row) {
+                        if (cell.is_null()) std::cout << "NULL";
+                        else std::cout.write(static_cast<const char *>(cell.data()), cell.length());
+                        std::cout << '\t';
                     }
+                    std::cout << '\n';
                 }
-                std::cout << "\n";
-            }
-            std::cout << "Command Tag: " << cursor.get_command_tag() << std::endl;
+                std::cout << cursor.get_command_tag() << '\n';
+            } while (cursor.next_result_set());
+            if (cursor.failed()) std::cerr << "Invalid result data\n";
         }
 
         wait_group.done();
@@ -90,7 +66,6 @@ int main(int argc, char *argv[])
         task->get_req()->set_query(query);
     } else {
         task->get_req()->set_query(query, params);
-        task->get_req()->set_result_format(1); // request binary format
     }
 
     task->start();

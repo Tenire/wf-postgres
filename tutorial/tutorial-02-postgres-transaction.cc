@@ -23,20 +23,11 @@ int main(int argc, char *argv[])
 
     WFFacilities::WaitGroup wait_group(1);
 
-    auto cb_rollback = [&conn, &wait_group](WFPostgresTask *task) {
-        PostgresStatus status = PostgresStatus::from_task(task);
-        std::cout << "[ROLLBACK] finished: " << status.to_string()
-                  << " (tx state: " << conn.get_last_transaction_state() << ")" << std::endl;
+    auto cb_error = [&conn, &wait_group](WFPostgresTask *task) {
+        std::cerr << "Query failed: " << get_status(task).to_string()
+                  << ", transaction state: " << conn.get_last_transaction_state()
+                  << "; disconnecting before reuse\n";
         wait_group.done();
-    };
-
-    auto cb_error = [&conn, &cb_rollback](WFPostgresTask *task) {
-        PostgresStatus status = PostgresStatus::from_task(task);
-        std::cerr << "Query failed: " << status.to_string()
-                  << ", is_transaction_failed=" << conn.is_transaction_failed()
-                  << ", rolling back..." << std::endl;
-        WFPostgresTask *rollback = conn.create_query_task("ROLLBACK", cb_rollback);
-        series_of(task)->push_back(rollback);
     };
 
     auto cb_commit = [&conn, &wait_group](WFPostgresTask *task) {

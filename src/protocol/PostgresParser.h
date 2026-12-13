@@ -5,7 +5,6 @@
 #include <map>
 #include <vector>
 #include "PostgresTypes.h"
-#include "PostgresResult.h"
 
 #include "PostgresStream.h"
 
@@ -55,7 +54,6 @@ public:
 
     static int parse_row_description(const uint8_t *data, size_t len, std::vector<PostgresField> *fields);
     static int parse_command_complete(const uint8_t *data, size_t len, std::string *command_tag);
-    static int parse_data_row(const uint8_t *data, size_t len, std::vector<PostgresCell> *row, const std::vector<PostgresField>& fields);
     static int parse_ready_for_query(const uint8_t *data, size_t len, char *transaction_state);
 };
 

@@ -1,174 +1,225 @@
 #ifndef _WF_POSTGRES_RESULT_H_
 #define _WF_POSTGRES_RESULT_H_
 
-
-#include <string>
-#include <vector>
-#include <map>
-#include <unordered_map>
 #include <chrono>
-#include <string.h>
-#include "PostgresTypes.h"
-#include "PostgresResponse.h"
+#include <ctime>
+#include <stdexcept>
+#include <unordered_map>
+#include "PostgresStatus.h"
+
 namespace wfpg {
 namespace protocol {
-class PostgresResponse;
 
-// Represents a parsed value. Supports both zero-copy references and owned copies.
-struct PostgresCell {
-private:
-    const void *data_;
-    size_t length_;
-    bool is_null_;
-    const PostgresField *field_;
-    std::string storage_; // Owns buffer if this cell was detached or deep-copied
+struct PostgresArray;
 
-    friend class PostgresResultCursor;
-
+// A view borrows the bytes of a response or owned row, never cursor metadata.
+class PostgresCellView {
 public:
-    PostgresCell() : data_(nullptr), length_(0), is_null_(true), field_(nullptr) {}
-    PostgresCell(const void* data, size_t length, bool is_null, const PostgresField* field)
-        : data_(data), length_(length), is_null_(is_null), field_(field) {}
+    PostgresCellView() = default;
+    PostgresCellView(const void *data, size_t length, int32_t oid, int16_t format)
+        : data_(data), length_(length), oid_(oid), format_(format) {}
 
-    PostgresCell(const PostgresCell& other)
-        : data_(other.data_), length_(other.length_), is_null_(other.is_null_),
-          field_(other.field_), storage_(other.storage_) {
-        if (!storage_.empty()) {
-            data_ = storage_.data();
-        }
-    }
-
-    PostgresCell& operator=(const PostgresCell& other) {
-        if (this != &other) {
-            is_null_ = other.is_null_;
-            length_ = other.length_;
-            field_ = other.field_;
-            storage_ = other.storage_;
-            if (!storage_.empty()) {
-                data_ = storage_.data();
-            } else {
-                data_ = other.data_;
-            }
-        }
-        return *this;
-    }
-
-    PostgresCell(PostgresCell&& other) noexcept
-        : data_(other.data_), length_(other.length_), is_null_(other.is_null_),
-          field_(other.field_), storage_(std::move(other.storage_)) {
-        if (!storage_.empty()) {
-            data_ = storage_.data();
-        }
-        other.data_ = nullptr;
-        other.length_ = 0;
-        other.is_null_ = true;
-    }
-
-    PostgresCell& operator=(PostgresCell&& other) noexcept {
-        if (this != &other) {
-            is_null_ = other.is_null_;
-            length_ = other.length_;
-            field_ = other.field_;
-            storage_ = std::move(other.storage_);
-            if (!storage_.empty()) {
-                data_ = storage_.data();
-            } else {
-                data_ = other.data_;
-            }
-            other.data_ = nullptr;
-            other.length_ = 0;
-            other.is_null_ = true;
-        }
-        return *this;
-    }
-
-    // Detach from response buffer: deep-copy into storage_ so it safely outlives the task
-    void detach() {
-        if (!is_null_ && data_ && storage_.empty() && length_ > 0) {
-            storage_.assign((const char*)data_, length_);
-            data_ = storage_.data();
-        }
-    }
-
-    bool is_detached() const { return !storage_.empty(); }
-
-    // Accessors
-    const void* data() const { return data_; }
+    const void *data() const { return data_; }
     size_t length() const { return length_; }
-    bool is_null() const { return is_null_; }
-    const PostgresField* field() const { return field_; }
+    bool is_null() const { return !data_; }
+    int32_t type_oid() const { return oid_; }
+    int16_t format() const { return format_; }
 
-    // Type Extraction Methods
-    bool as_bool() const;
-    long long as_int() const;
-    int64_t as_bigint() const;
-    double as_double() const;
-    float as_float() const;
-    std::string as_datetime_string() const;
-    std::string as_date_string() const;
-    std::string as_time_string() const;
-    bool as_date(struct tm *tm) const;
-    bool as_time(struct tm *tm, int *usec = nullptr) const;
-    bool as_datetime(struct tm *tm, int *usec = nullptr) const;
-    std::chrono::system_clock::time_point as_time_point() const;
-    std::string as_string() const;
-    std::string as_jsonb_string() const;
-    std::string as_uuid_string() const;
-    std::vector<PostgresCell> as_array() const;
-    std::vector<uint8_t> as_bytea() const;
-    std::vector<std::string> as_string_array() const;
-    std::vector<int64_t> as_bigint_array() const;
+    bool try_get(bool& out) const;
+    bool try_get(int16_t& out) const;
+    bool try_get(int32_t& out) const;
+    bool try_get(int64_t& out) const;
+    bool try_get(uint16_t& out) const;
+    bool try_get(uint32_t& out) const;
+    bool try_get(uint64_t& out) const;
+    bool try_get(float& out) const;
+    bool try_get(double& out) const;
+    // Text results retain their server spelling. Binary NUMERIC keeps decimal
+    // scale; binary temporal values use ISO notation (TIMESTAMPTZ in UTC).
+    bool try_get(std::string& out) const;
+    bool try_get(std::vector<uint8_t>& out) const;
+    bool try_get(std::chrono::system_clock::time_point& out) const;
+    bool try_get(PostgresArray& out) const;
+
+    template<class T>
+    T as() const
+    {
+        T value;
+        if (!try_get(value))
+            throw std::invalid_argument(is_null() ? "Cannot convert SQL NULL" :
+                                                   "Cannot convert PostgreSQL cell");
+        return value;
+    }
+
+    template<class T>
+    T value_or(const T& fallback) const
+    {
+        if (is_null())
+            return fallback;
+        return as<T>();
+    }
+
+    bool as_date(struct tm *out) const;
+    bool as_time(struct tm *out, int *usec = nullptr) const;
+    bool as_datetime(struct tm *out, int *usec = nullptr) const;
+
+private:
+    const void *data_ = nullptr;
+    size_t length_ = 0;
+    int32_t oid_ = 0;
+    int16_t format_ = 0;
 };
 
-class PostgresResultCursor
-{
+// Borrows bytes and field metadata from a response. Copies remain valid across
+// cursor advancement and destruction while the response stays alive and unchanged.
+class PostgresRowView {
 public:
-    PostgresResultCursor(PostgresResponse *resp);
-    PostgresResultCursor(PostgresResponse&& resp);
+    class const_iterator {
+    public:
+        const_iterator() = default;
+        PostgresCellView operator*() const;
+        const_iterator& operator++();
+        const_iterator operator++(int) {
+            const_iterator previous = *this;
+            ++*this;
+            return previous;
+        }
+        bool operator==(const const_iterator& other) const { return data_ == other.data_; }
+        bool operator!=(const const_iterator& other) const { return !(*this == other); }
 
-    PostgresResultCursor(PostgresResultCursor&& other) noexcept;
-    PostgresResultCursor& operator=(PostgresResultCursor&& other) noexcept;
+    private:
+        friend class PostgresRowView;
+        const_iterator(const uint8_t *data, const PostgresField *field, const uint8_t *end)
+            : data_(data), field_(field), end_(end) {}
 
-    PostgresResultCursor(const PostgresResultCursor&) = delete;
-    PostgresResultCursor& operator=(const PostgresResultCursor&) = delete;
+        const uint8_t *data_ = nullptr;
+        const PostgresField *field_ = nullptr;
+        const uint8_t *end_ = nullptr;
+    };
 
-    // Move to the next row in the current result set. Returns false if no more rows.
-    // Zero-copy by default (points directly to PostgresResponse buffer).
-    bool fetch_row(std::vector<PostgresCell>& row);
-    bool fetch_row(std::map<std::string, PostgresCell>& row_map);
-    bool fetch_row(std::unordered_map<std::string, PostgresCell>& row_map);
-    bool fetch_all(std::vector<std::vector<PostgresCell>>& rows);
+    PostgresRowView() = default;
+    size_t size() const { return size_; }
+    bool empty() const { return size_ == 0; }
 
-    // Owned copy variants: cells are detached and safe across coroutine resumptions and task destruction.
-    bool fetch_row_copy(std::vector<PostgresCell>& row);
-    bool fetch_row_copy(std::map<std::string, PostgresCell>& row_map);
-    bool fetch_row_copy(std::unordered_map<std::string, PostgresCell>& row_map);
-    bool fetch_all_copy(std::vector<std::vector<PostgresCell>>& rows);
+    // Both forms check bounds. Locating a field scans preceding wire lengths.
+    PostgresCellView operator[](size_t index) const { return at(index); }
+    PostgresCellView at(size_t index) const;
+
+    const_iterator begin() const { return const_iterator(data_, fields_, end_); }
+    const_iterator end() const {
+        return fields_ ? const_iterator(end_, nullptr, nullptr) : const_iterator();
+    }
+
+private:
+    friend class PostgresResultCursor;
+    PostgresRowView(const uint8_t *data, const uint8_t *end, const PostgresField *fields, size_t size)
+        : data_(data), end_(end), fields_(fields), size_(size) {}
+
+    const uint8_t *data_ = nullptr;
+    const uint8_t *end_ = nullptr;
+    const PostgresField *fields_ = nullptr; // Null for the default view and synthetic COPY rows.
+    size_t size_ = 0;
+};
+
+class PostgresRow {
+public:
+    size_t size() const { return columns_.size(); }
+    void clear() { columns_.clear(); bytes_.clear(); }
+    void append(PostgresCellView cell);
+    PostgresCellView operator[](size_t index) const &;
+    PostgresCellView operator[](size_t) const && = delete;
+
+private:
+    friend class PostgresResultCursor;
+    struct Column {
+        size_t offset, length;
+        int32_t oid;
+        int16_t format;
+    };
+    std::vector<Column> columns_;
+    std::string bytes_;
+};
+
+struct PostgresArray {
+    int32_t element_oid = 0;
+    std::vector<int32_t> dimensions, lower_bounds;
+    PostgresRow elements;
+
+    size_t size() const { return elements.size(); }
+    PostgresCellView operator[](size_t index) const & { return elements[index]; }
+    PostgresCellView operator[](size_t) const && = delete;
+};
+
+enum class PostgresFetch { Row, End, Error };
+
+class PostgresResultCursor {
+public:
+    explicit PostgresResultCursor(const PostgresResponse& response);
+    PostgresResultCursor(const PostgresResponse&&) = delete;
+
+    PostgresFetch fetch_row(std::vector<PostgresCellView>& row);
+    PostgresFetch fetch_row(std::map<std::string, PostgresCellView>& row);
+    PostgresFetch fetch_row(std::unordered_map<std::string, PostgresCellView>& row);
+    PostgresFetch fetch_row(PostgresRow& row);
+
+    // Fetches a borrowed row, including empty DataRows and synthetic COPY rows.
+    // End and Error reset the output to a default view.
+    PostgresFetch fetch_row(PostgresRowView& row);
+
+    // Consumes one row of the current result set at the same position as fetch_row.
+    // Returns Row for a single field, including SQL NULL or the synthetic field
+    // of a COPY data frame. The view borrows from the response.
+    // Returns End at result-set exhaustion. A zero- or multi-column DataRow or
+    // malformed input causes a sticky Error. End and Error reset cell to a default view.
+    PostgresFetch fetch_cell(PostgresCellView& cell);
+
     bool next_result_set();
-    int get_field_count() const;
-    const std::vector<PostgresField>& get_fields() const { return fields_; }
-    const std::string& get_command_tag() const { return command_tag_; }
+    bool failed() const { return failed_; }
+    int get_field_count() const { return static_cast<int>(get_fields().size()); }
+    const std::vector<PostgresField>& get_fields() const;
+    const std::string& get_command_tag() const;
     std::string get_command() const;
     unsigned long long get_insert_oid() const;
     unsigned long long get_affected_rows() const;
 
 private:
-    void parse_metadata();
+    template<class ReadData, class ReadCopy>
+    PostgresFetch read_row(ReadData read_data, ReadCopy read_copy, bool single_cell = false);
+    template<class Row>
+    PostgresFetch materialize_row(Row& row, bool single_cell = false);
+    template<class Row> static void reserve_columns(Row&, size_t) {}
+    static void reserve_columns(std::vector<PostgresCellView>& row, size_t count);
+    static void reserve_columns(PostgresRow& row, size_t count);
 
-    const uint8_t *head_;
-    const uint8_t *end_;
-    const uint8_t *cursor_;
-    
-    std::vector<PostgresField> fields_;
-    std::string command_tag_;
-    bool current_result_set_done_;
-    bool owns_resp_{false};
-    PostgresResponse owned_resp_;
+    const PostgresResponse *response_;
+    size_t set_ = 0;
+    size_t offset_ = 0;
+    bool failed_ = false;
+};
+
+class PostgresResult {
+public:
+    explicit PostgresResult(PostgresStatus status) : status_(std::move(status)) {}
+    explicit PostgresResult(WFPostgresTask& task)
+        : status_(get_status(&task)), response_(std::move(*task.get_resp())) {}
+    explicit PostgresResult(PostgresResponse&& response)
+        : status_(response.is_error() ? PostgresStatus::from_server_error(response.get_error())
+                                      : PostgresStatus::success()),
+          response_(std::move(response)) {}
+
+    const PostgresStatus& status() const & { return status_; }
+    const PostgresStatus& status() const && = delete;
+    const PostgresResponse& response() const & { return response_; }
+    const PostgresResponse& response() const && = delete;
+    PostgresResultCursor cursor() const & { return PostgresResultCursor(response_); }
+    PostgresResultCursor cursor() const && = delete;
+
+private:
+    PostgresStatus status_;
+    PostgresResponse response_;
 };
 
 } // namespace protocol
-
-
 } // namespace wfpg
 
-#endif // _WF_POSTGRES_RESULT_H_
+#endif

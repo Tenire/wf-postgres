@@ -1,56 +1,58 @@
 #include "workflow/WFFacilities.h"
 #include "PostgresTask.h"
+#include "PostgresStatus.h"
 #include "WFPostgresConnection.h"
+#include "WFPostgresError.h"
 #include <iostream>
+#include <atomic>
+#include "workflow/WFTaskFactory.h"
 
 using namespace wfpg;
 using namespace wfpg::protocol;
 
-static WFFacilities::WaitGroup wait_group(1);
-
-void cancel_callback(WFPostgresTask *task)
+static void cancel_first_query(WFPostgresConnection& conn, std::atomic<int>& code)
 {
-    if (task->get_state() == WFT_STATE_SUCCESS) {
-        std::cout << "Cancel task finished successfully (packet sent).\n";
-    } else {
-        std::cerr << "Cancel task failed! Error: " << task->get_error() << "\n";
-    }
-}
-
-void pg_callback(WFPostgresTask *task)
-{
-    if (task->get_state() == WFT_STATE_SYS_ERROR && task->get_error() == ECONNRESET) {
-        std::cout << "Query successfully canceled (ECONNRESET as expected).\n";
-    } else if (task->get_state() == WFT_STATE_SYS_ERROR && task->get_error() == 0) {
-        std::cout << "Query successfully canceled (EOF as expected).\n";
-    } else if (task->get_state() == WFT_STATE_TASK_ERROR) {
-        std::cout << "Query failed with task error (might be cancel error msg).\n";
-    } else if (task->get_state() == WFT_STATE_SUCCESS) {
-        if (task->get_resp()->is_error()) {
-            std::cout << "Query canceled, returned FATAL_ERROR: " << task->get_resp()->get_error().message << "\n";
-        } else {
-            std::cerr << "Query finished successfully? That shouldn't happen!\n";
-        }
-    } else {
-        std::cerr << "Query finished with unexpected state: " << task->get_state() << " error: " << task->get_error() << "\n";
-    }
-    wait_group.done();
+    WFFacilities::WaitGroup done(2);
+    bool scheduled = false;
+    auto *query = conn.create_query_task("SELECT pg_sleep(4)", [&](WFPostgresTask *t) {
+        const auto status = get_status(t);
+        if (t->get_state() != WFT_STATE_SUCCESS || t->get_resp()->get_sql_state() != "57014" ||
+            status.ok() || status.kind() != PostgresStatusKind::SERVER_ERROR ||
+            status.transport_state() != WFT_STATE_SUCCESS || status.transport_error() != 0 ||
+            status.sqlstate() != "57014") code = 1;
+        if (!scheduled) done.done();
+        done.done();
+    });
+    query->set_keep_alive(0);
+    query->set_prepare([&](WFPostgresTask *) {
+        scheduled = true;
+        WFTaskFactory::create_timer_task(250000, [&](WFTimerTask *) {
+            conn.create_cancel_task([&](WFPostgresTask *t) {
+                if (t->get_state() != WFT_STATE_SUCCESS) code = 1;
+                done.done();
+            })->start();
+        })->start();
+    });
+    query->start();
+    done.wait();
 }
 
 int main(int argc, char *argv[])
 {
-    std::string url = "postgres://wf_tester:wf_secret@127.0.0.1:5433/wf_testdb";
-    if (argc > 1) {
-        url = argv[1];
-    }
+    if (argc != 2) return 2;
 
     WFFacilities::WaitGroup wait_group(2);
     WFPostgresConnection conn(1);
-    conn.init(url);
+    if (conn.init(argv[1]) != 0) return 1;
 
     std::atomic<int> exit_code{0};
 
-    auto *dummy = conn.create_query_task("SELECT 1;", [&conn, url, &wait_group, &exit_code](WFPostgresTask *task) {
+    cancel_first_query(conn, exit_code);
+    int32_t original = conn.get_backend_pid();
+    cancel_first_query(conn, exit_code);
+    if (!original || original == conn.get_backend_pid()) return 1;
+
+    auto *dummy = conn.create_query_task("SELECT 1;", [&conn, &wait_group, &exit_code](WFPostgresTask *task) {
         if (task->get_state() != WFT_STATE_SUCCESS || task->get_resp()->is_error()) {
             std::cerr << "Dummy query failed, state: " << task->get_state() << " error: " << task->get_error() << "\n";
             exit_code = 1;
@@ -111,6 +113,18 @@ int main(int argc, char *argv[])
 
     dummy->start();
     wait_group.wait();
+    WFFacilities::WaitGroup idle(1);
+    auto *late = conn.create_cancel_task([&](WFPostgresTask *t) {
+        const auto status = get_status(t);
+        if (t->get_state() != WFT_STATE_TASK_ERROR || t->get_error() != WFT_ERR_POSTGRES_NO_ACTIVE_QUERY ||
+            status.ok() || status.kind() != PostgresStatusKind::TRANSPORT_ERROR ||
+            status.transport_state() != WFT_STATE_TASK_ERROR ||
+            status.transport_error() != WFT_ERR_POSTGRES_NO_ACTIVE_QUERY || !status.sqlstate().empty())
+            exit_code = 1;
+        idle.done();
+    });
+    late->start();
+    idle.wait();
     conn.deinit();
 
     return exit_code.load();

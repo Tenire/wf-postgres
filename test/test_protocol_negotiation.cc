@@ -1,166 +1,153 @@
+#include "workflow/WFFacilities.h"
+#include "WFPostgresConnection.h"
+#include "PostgresResult.h"
+#include <atomic>
+#include <cstdint>
 #include <iostream>
 #include <string>
-#include <arpa/inet.h>
-#include "workflow/URIParser.h"
-#include "workflow/StringUtil.h"
-#include "workflow/WFTaskFactory.h"
-#include "workflow/WFFacilities.h"
-#include <atomic>
-#include "WFPostgresClient.h"
+#include <vector>
 
 using namespace wfpg;
 using namespace wfpg::protocol;
 
-class MockStartupRequest : public PostgresRequest {
-public:
-    std::string user_ = "postgres";
-    std::string db_;
-    std::string forced_option_key;
-    std::string forced_option_val;
-    uint32_t proto_version = 196610; // 3.2
+static void append_u32(std::string& out, uint32_t value)
+{
+    out.push_back(static_cast<char>((value >> 24) & 0xff));
+    out.push_back(static_cast<char>((value >> 16) & 0xff));
+    out.push_back(static_cast<char>((value >> 8) & 0xff));
+    out.push_back(static_cast<char>(value & 0xff));
+}
 
-    int encode(struct iovec vectors[], int max) override {
-        std::string packet;
-        std::string params;
-        
-        params += "user"; params.push_back('\0');
-        params += user_; params.push_back('\0');
-        
-        if (!db_.empty()) {
-            params += "database"; params.push_back('\0');
-            params += db_; params.push_back('\0');
-        }
-        
-        if (!forced_option_key.empty()) {
-            params += forced_option_key; params.push_back('\0');
-            params += forced_option_val; params.push_back('\0');
-        }
-        params.push_back('\0'); // Final terminator
+static std::string make_negotiation_frame(uint32_t version,
+                                          const std::vector<std::string>& unsupported)
+{
+    std::string payload;
+    append_u32(payload, version);
+    append_u32(payload, static_cast<uint32_t>(unsupported.size()));
+    for (size_t i = 0; i < unsupported.size(); ++i) {
+        payload += unsupported[i];
+        payload.push_back('\0');
+    }
 
-        uint32_t len = htonl(4 + 4 + params.size());
-        uint32_t proto = htonl(proto_version);
-        packet.append((char*)&len, 4);
-        packet.append((char*)&proto, 4);
-        packet.append(params);
-        
-        buf_ = packet;
-        vectors[0].iov_base = (void *)buf_.c_str();
-        vectors[0].iov_len = buf_.size();
+    std::string frame;
+    frame.push_back('v');
+    append_u32(frame, static_cast<uint32_t>(4 + payload.size()));
+    frame += payload;
+    return frame;
+}
+
+static int test_offline_negotiation()
+{
+    int result = 0;
+
+    {
+        PostgresResponse response;
+        response.set_is_startup(true);
+        response.set_auth("neg_user", "neg_pass");
+
+        std::vector<std::string> unsupported;
+        unsupported.push_back("_pq_.unsupported_test");
+        unsupported.push_back("_pq_.second_option");
+        std::string frame = make_negotiation_frame(196610, unsupported);
+
+        size_t first_size = 3;
+        response.append_data(frame.data(), &first_size);
+        size_t second_size = frame.size() - first_size;
+        response.append_data(frame.data() + first_size, &second_size);
+
+        if (response.get_negotiated_protocol_version() != 196610) {
+            std::cerr << "FAILURE: offline parser did not read negotiated version, got "
+                      << response.get_negotiated_protocol_version() << "\n";
+            result = 1;
+        }
+        const std::vector<std::string>& options = response.get_negotiated_unsupported_options();
+        if (options.size() != 2 || options[0] != "_pq_.unsupported_test" ||
+            options[1] != "_pq_.second_option") {
+            std::cerr << "FAILURE: offline parser did not read unsupported options\n";
+            result = 1;
+        }
+    }
+
+    {
+        PostgresResponse response;
+        response.set_is_startup(true);
+        response.set_auth("neg_user", "neg_pass");
+        std::string frame = make_negotiation_frame(196610, std::vector<std::string>());
+        size_t size = frame.size();
+        response.append_data(frame.data(), &size);
+
+        if (response.get_negotiated_protocol_version() != 196610 ||
+            !response.get_negotiated_unsupported_options().empty()) {
+            std::cerr << "FAILURE: offline parser mishandled an empty unsupported option list\n";
+            result = 1;
+        }
+    }
+
+    if (result == 0)
+        std::cout << "SUCCESS: offline negotiation parser validated\n";
+    return result;
+}
+
+static int test_driver_startup(const std::string& url)
+{
+    WFPostgresConnection conn(1);
+    if (conn.init(url) != 0) {
+        std::cerr << "FAILURE: driver connection init failed\n";
         return 1;
     }
-private:
-    std::string buf_;
-};
 
-int main(int argc, char *argv[]) {
-    if (argc < 2) {
-        std::cerr << "Usage: " << argv[0] << " <postgres_url>" << std::endl;
-        return 1;
-    }
-    
-    ParsedURI uri;
-    if (URIParser::parse(argv[1], uri) != 0) {
-        std::cerr << "Invalid URL" << std::endl;
-        return 1;
-    }
-    
-    std::string host = uri.host ? uri.host : "127.0.0.1";
-    int port = uri.port ? atoi(uri.port) : 5432;
-    bool is_ssl = (uri.scheme && (strcasecmp(uri.scheme, "postgresqls") == 0 || strcasecmp(uri.scheme, "tcps") == 0));
-    std::string scheme = is_ssl ? "tcps://" : "tcp://";
-    std::string target_url = scheme + host + ":" + std::to_string(port);
-
-    std::string user = "postgres";
-    std::string pass;
-    std::string db;
-    if (uri.userinfo) {
-        const char *colon = strchr(uri.userinfo, ':');
-        if (colon) {
-            user.assign(uri.userinfo, colon - uri.userinfo);
-            pass.assign(colon + 1);
-            StringUtil::url_decode(pass);
-        } else {
-            user.assign(uri.userinfo);
-        }
-        StringUtil::url_decode(user);
-    }
-    if (uri.path && uri.path[0] == '/' && uri.path[1]) {
-        db.assign(uri.path + 1);
-        StringUtil::url_decode(db);
-    }
-
+    std::atomic<int> result{0};
     WFFacilities::WaitGroup wait_group(1);
-    std::atomic<int> test_result{0};
 
-    std::cout << "Starting plain_32 test..." << std::endl;
-    auto *task1 = WFNetworkTaskFactory<MockStartupRequest, PostgresResponse>::create_client_task(
-        TT_TCP, target_url, 0, [&wait_group, target_url, user, pass, db, &test_result](WFNetworkTask<MockStartupRequest, PostgresResponse> *task) {
-            if (task->get_state() != WFT_STATE_SUCCESS) {
-                std::cerr << "plain_32 network error: " << task->get_error() << std::endl;
-                test_result = 1;
-            } else {
-                auto *resp = task->get_resp();
-                std::cout << "plain_32 test completed." << std::endl;
-                if (resp->get_negotiated_protocol_version() != 0) {
-                    std::cout << "plain_32 Negotiated Version: " << resp->get_negotiated_protocol_version() << std::endl;
-                } else if (resp->is_error()) {
-                    std::cout << "plain_32 Error: " << resp->get_error().message << std::endl;
-                    test_result = 1;
-                } else {
-                    std::cout << "plain_32 succeeded directly (No 'v' frame, natural auth)." << std::endl;
-                }
+    auto *task = conn.create_query_task("SELECT 42;", [&](WFPostgresTask *t) {
+        if (t->get_state() != WFT_STATE_SUCCESS) {
+            std::cerr << "FAILURE: driver query failed, state=" << t->get_state()
+                      << " error=" << t->get_error() << "\n";
+            result = 1;
+        } else if (t->get_resp()->is_error()) {
+            std::cerr << "FAILURE: driver query returned SQL error: "
+                      << t->get_resp()->get_error().message << "\n";
+            result = 1;
+        } else {
+            PostgresResultCursor cursor(*t->get_resp());
+            std::vector<PostgresCellView> row;
+            int32_t n;
+            if (cursor.fetch_row(row) != PostgresFetch::Row || row.size() != 1 || !row[0].try_get(n) || n != 42) {
+                std::cerr << "FAILURE: driver query did not return the expected row\n";
+                result = 1;
+            } else if (t->get_resp()->get_backend_pid() == 0) {
+                std::cerr << "FAILURE: startup completed without a backend session\n";
+                result = 1;
             }
-            
-            std::cout << "\nStarting forced_option test..." << std::endl;
-            auto *task2 = WFNetworkTaskFactory<MockStartupRequest, PostgresResponse>::create_client_task(
-                TT_TCP, target_url, 0, [&wait_group, &test_result](WFNetworkTask<MockStartupRequest, PostgresResponse> *t) {
-                    if (t->get_state() != WFT_STATE_SUCCESS) {
-                        std::cerr << "forced_option network error: " << t->get_error() << std::endl;
-                        test_result = 1;
-                    } else {
-                        auto *r = t->get_resp();
-                        std::cout << "forced_option test completed." << std::endl;
-                        if (r->get_negotiated_protocol_version() != 0) {
-                            std::cout << "forced_option Negotiated Version: " << r->get_negotiated_protocol_version() << std::endl;
-                            bool found = false;
-                            for (const auto& opt : r->get_negotiated_unsupported_options()) {
-                                std::cout << "Unsupported Option Received: " << opt << std::endl;
-                                if (opt == "_pq_.unsupported_test") found = true;
-                            }
-                            if (!found) {
-                                std::cerr << "Error: server sent 'v' frame but _pq_.unsupported_test was NOT in the unsupported options list!" << std::endl;
-                                test_result = 1;
-                            }
-                        } else {
-                            std::cerr << "Error: server did not send 'v' frame for unsupported option!" << std::endl;
-                            test_result = 1;
-                        }
-                    }
-                    wait_group.done();
-                });
-            
-            task2->get_req()->user_ = user;
-            task2->get_req()->db_ = db;
-            task2->get_req()->forced_option_key = "_pq_.unsupported_test";
-            task2->get_req()->forced_option_val = "1";
-            task2->get_resp()->set_is_startup(true);
-            task2->get_resp()->set_auth(user, pass);
-            task2->start();
-        });
-    
-    task1->get_req()->user_ = user;
-    task1->get_req()->db_ = db;
-    task1->get_resp()->set_is_startup(true);
-    task1->get_resp()->set_auth(user, pass);
-    task1->start();
-    
+        }
+        wait_group.done();
+    });
+
+    task->set_receive_timeout(5000);
+    task->start();
     wait_group.wait();
-    
-    if (test_result == 0) {
-        std::cout << "\nAll protocol negotiation tests passed!" << std::endl;
-    } else {
-        std::cerr << "\nProtocol negotiation tests FAILED!" << std::endl;
+
+    if (conn.get_backend_pid() == 0) {
+        std::cerr << "FAILURE: driver did not record the backend session after startup\n";
+        result = 1;
     }
-    
-    return test_result.load();
+
+    conn.deinit();
+    if (result == 0)
+        std::cout << "SUCCESS: driver completed startup and executed the query\n";
+    return result;
+}
+
+int main(int argc, char *argv[])
+{
+    if (argc != 2) {
+        std::cerr << "USAGE: " << argv[0] << " <postgres_url>\n";
+        return 1;
+    }
+
+    int result = test_offline_negotiation();
+    if (test_driver_startup(argv[1]) != 0)
+        result = 1;
+
+    return result;
 }

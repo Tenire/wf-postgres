@@ -13,44 +13,168 @@
 #include <openssl/hmac.h>
 #include <openssl/evp.h>
 #include <openssl/rand.h>
+#include <openssl/crypto.h>
+#include <array>
+#include <climits>
+#include <iterator>
+#include <list>
+#include <mutex>
 #include <string.h>
+#include <unordered_map>
 
 namespace wfpg {
 namespace protocol {
 
+namespace {
+
+constexpr size_t kMaxSaltedPasswordCacheEntries = 256;
+constexpr size_t kScramKeyLen = 32;
+
+struct SaltedPasswordCacheKey {
+    std::array<unsigned char, SHA256_DIGEST_LENGTH> fingerprint;
+    int iterations;
+
+    ~SaltedPasswordCacheKey() {
+        OPENSSL_cleanse(fingerprint.data(), fingerprint.size());
+    }
+
+    bool operator==(const SaltedPasswordCacheKey& other) const {
+        return iterations == other.iterations && fingerprint == other.fingerprint;
+    }
+};
+
+struct SaltedPasswordCacheKeyHash {
+    size_t operator()(const SaltedPasswordCacheKey& key) const {
+        size_t h;
+        memcpy(&h, key.fingerprint.data(), sizeof(h));
+        return h ^ static_cast<size_t>(key.iterations);
+    }
+};
+
+struct ScramKey {
+    unsigned char bytes[kScramKeyLen];
+
+    ~ScramKey() { OPENSSL_cleanse(bytes, sizeof(bytes)); }
+};
+
+struct SaltedPasswordCacheEntry {
+    SaltedPasswordCacheKey key;
+    ScramKey salted_password;
+};
+
+class SaltedPasswordCache {
+public:
+    bool get(const SaltedPasswordCacheKey& key, unsigned char out[kScramKeyLen]) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = index_.find(key);
+        if (it == index_.end()) {
+            return false;
+        }
+        lru_.splice(lru_.begin(), lru_, it->second);
+        memcpy(out, it->second->salted_password.bytes, kScramKeyLen);
+        return true;
+    }
+
+    void put(const SaltedPasswordCacheKey& key, const unsigned char salted_password[kScramKeyLen]) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = index_.find(key);
+        if (it != index_.end()) {
+            lru_.splice(lru_.begin(), lru_, it->second);
+            return;
+        }
+
+        if (lru_.size() >= kMaxSaltedPasswordCacheEntries) {
+            auto last = std::prev(lru_.end());
+            index_.erase(last->key);
+            lru_.pop_back();
+        }
+
+        lru_.emplace_front();
+        lru_.front().key = key;
+        memcpy(lru_.front().salted_password.bytes, salted_password, kScramKeyLen);
+        index_.emplace(key, lru_.begin());
+    }
+
+    void clear() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        index_.clear();
+        lru_.clear();
+    }
+
+    size_t size() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return lru_.size();
+    }
+
+private:
+    std::mutex mutex_;
+    std::list<SaltedPasswordCacheEntry> lru_;
+    std::unordered_map<SaltedPasswordCacheKey,
+                       std::list<SaltedPasswordCacheEntry>::iterator,
+                       SaltedPasswordCacheKeyHash> index_;
+};
+
+SaltedPasswordCache& get_salted_password_cache() {
+    static SaltedPasswordCache cache;
+    return cache;
+}
+
+bool sign(const ScramKey& key, const char *input, size_t size, ScramKey& output) {
+    unsigned int length;
+    return HMAC(EVP_sha256(), key.bytes, kScramKeyLen,
+                reinterpret_cast<const unsigned char *>(input), size,
+                output.bytes, &length) && length == kScramKeyLen;
+}
+
+void cleanse_string(std::string& s) {
+    if (!s.empty()) {
+        OPENSSL_cleanse(&s[0], s.size());
+        s.clear();
+    }
+}
+
+} // namespace
+
 static std::string base64_encode(const unsigned char *buffer, size_t length) {
     size_t out_len = 4 * ((length + 2) / 3);
-    char *out = new char[out_len + 1];
-    int ret = EVP_EncodeBlock((unsigned char *)out, buffer, length);
-    out[ret] = '\0';
-    std::string res(out, ret);
-    delete[] out;
-    return res;
+    std::string out(out_len + 1, '\0');
+    int ret = EVP_EncodeBlock(reinterpret_cast<unsigned char *>(&out[0]), buffer, length);
+    if (ret < 0) return {};
+    out.resize(ret);
+    return out;
 }
 
 static std::string base64_decode(const std::string& b64) {
-    size_t in_len = b64.size();
-    if (in_len == 0) return "";
-    
-    size_t out_max = 3 * in_len / 4;
-    unsigned char* out = new unsigned char[out_max];
-    
-    int ret = EVP_DecodeBlock(out, (const unsigned char*)b64.c_str(), in_len);
-    if (ret < 0) {
-        delete[] out;
-        return "";
-    }
-    
-    size_t pad_len = 0;
-    if (in_len > 0 && b64[in_len - 1] == '=') pad_len++;
-    if (in_len > 1 && b64[in_len - 2] == '=') pad_len++;
-    
-    std::string res((char*)out, ret - pad_len);
-    delete[] out;
-    return res;
+    const size_t n = b64.size();
+    if (!n || n % 4 || n > INT_MAX) return {};
+    const size_t padding = (b64[n - 1] == '=') + (b64[n - 2] == '=');
+    if (b64.find('=') < n - padding) return {};
+    std::string out(n / 4 * 3, '\0');
+    int len = EVP_DecodeBlock(reinterpret_cast<unsigned char *>(&out[0]),
+                              reinterpret_cast<const unsigned char *>(b64.data()), n);
+    if (len < 0 || static_cast<size_t>(len) != out.size()) return {};
+    out.resize(out.size() - padding);
+    return out;
+}
+
+ScramAuth::~ScramAuth() {
+    cleanse_string(password);
+    cleanse_string(expected_server_signature);
+}
+
+void ScramAuth::clear_cache() {
+    get_salted_password_cache().clear();
+}
+
+size_t ScramAuth::cache_size() {
+    return get_salted_password_cache().size();
 }
 
 void ScramAuth::init(const std::string& user, const std::string& pass) {
+    cleanse_string(password);
+    cleanse_string(expected_server_signature);
+    client_nonce.clear();
+    client_first_message_bare.clear();
     this->user = user;
     this->password = pass;
 }
@@ -66,102 +190,65 @@ std::string ScramAuth::generate_client_first_message() {
 }
 
 std::string ScramAuth::generate_client_final_message(const std::string& server_first_message) {
-    // Parse Server First Message: r=nonce,s=salt,i=iterations
-    std::string server_nonce, salt_b64;
-    int iterations = -1;
-    
-    size_t pos = 0, next_pos = 0;
-    while (next_pos != std::string::npos) {
-        next_pos = server_first_message.find(',', pos);
-        std::string part = server_first_message.substr(pos, next_pos - pos);
-        if (part.size() > 2) {
-            if (part[0] == 'r' && part[1] == '=') server_nonce = part.substr(2);
-            else if (part[0] == 's' && part[1] == '=') salt_b64 = part.substr(2);
-            else if (part[0] == 'i' && part[1] == '=') {
-                try {
-                    iterations = std::stoi(part.substr(2));
-                } catch (...) {
-                    return ""; // iterations parse failed
-                }
-            }
-        }
-        pos = next_pos + 1;
+    cleanse_string(expected_server_signature);
+    if (client_nonce.empty() || password.size() > INT_MAX) return {};
+    const std::string& msg = server_first_message;
+    const size_t salt_pos = msg.find(',');
+    if (msg.compare(0, 2, "r=") || salt_pos == std::string::npos ||
+        salt_pos <= 2 + client_nonce.size() || msg.compare(2, client_nonce.size(), client_nonce) ||
+        msg.compare(salt_pos, 3, ",s=")) return {};
+    const size_t iter_pos = msg.find(',', salt_pos + 3);
+    if (iter_pos == std::string::npos || msg.compare(iter_pos, 3, ",i=")) return {};
+
+    size_t pos = iter_pos + 3;
+    if (pos == msg.size() || msg[pos] == '0') return {};
+    int iterations = 0;
+    for (; pos < msg.size() && msg[pos] != ','; ++pos) {
+        const int digit = msg[pos] - '0';
+        if (digit < 0 || digit > 9 || iterations > (INT_MAX - digit) / 10) return {};
+        iterations = iterations * 10 + digit;
+    }
+    if (!iterations) return {};
+    while (pos < msg.size()) {
+        if (msg.size() - pos < 4 || msg[pos + 2] != '=' || strchr("rsim", msg[pos + 1])) return {};
+        pos = msg.find(',', pos + 3);
     }
 
-    if (server_nonce.empty() || salt_b64.empty() || iterations <= 0) {
-        return ""; // Missing or invalid r/s/i parameters
+    const std::string salt = base64_decode(msg.substr(salt_pos + 3, iter_pos - salt_pos - 3));
+    if (salt.empty()) return {};
+    const auto *salt_bytes = reinterpret_cast<const unsigned char *>(salt.data());
+    SaltedPasswordCacheKey key;
+    key.iterations = iterations;
+    unsigned int length;
+    if (!HMAC(EVP_sha256(), password.data(), password.size(), salt_bytes, salt.size(),
+              key.fingerprint.data(), &length) || length != key.fingerprint.size()) return {};
+    ScramKey salted;
+    auto& cache = get_salted_password_cache();
+    if (!cache.get(key, salted.bytes)) {
+        if (PKCS5_PBKDF2_HMAC(password.data(), password.size(),
+                              salt_bytes, salt.size(),
+                              iterations, EVP_sha256(), kScramKeyLen, salted.bytes) != 1) return {};
+        cache.put(key, salted.bytes);
     }
 
-    if (server_nonce.substr(0, client_nonce.size()) != client_nonce) {
-        return ""; // Invalid nonce
-    }
-
-    std::string salt = base64_decode(salt_b64);
-    if (salt.empty() && !salt_b64.empty()) {
-        return ""; // base64 decode failed
-    }
-    
-    unsigned char salted_password[32];
-    if (PKCS5_PBKDF2_HMAC(password.c_str(), password.size(),
-                      (const unsigned char*)salt.data(), salt.size(),
-                      iterations, EVP_sha256(),
-                      32, salted_password) != 1) {
-        return ""; // PBKDF2 failed
-    }
-
-    salted_password_cache.assign((char*)salted_password, 32);
-
-    unsigned char client_key[32];
-    unsigned int len;
-    HMAC(EVP_sha256(), salted_password, 32,
-         (const unsigned char*)"Client Key", 10,
-         client_key, &len);
-
-    unsigned char stored_key[32];
-    SHA256(client_key, 32, stored_key);
-
-    std::string client_final_without_proof = "c=biws,r=" + server_nonce;
-    auth_message = client_first_message_bare + "," + 
-                   server_first_message + "," + 
-                   client_final_without_proof;
-
-    unsigned char client_signature[32];
-    HMAC(EVP_sha256(), stored_key, 32,
-         (const unsigned char*)auth_message.data(), auth_message.size(),
-         client_signature, &len);
-
-    unsigned char client_proof[32];
-    for (int i = 0; i < 32; i++) {
-        client_proof[i] = client_key[i] ^ client_signature[i];
-    }
-
-    return client_final_without_proof + ",p=" + base64_encode(client_proof, 32);
+    const std::string final = "c=biws," + msg.substr(0, salt_pos);
+    const std::string auth = client_first_message_bare + "," + msg + "," + final;
+    ScramKey client, stored, proof, server, signature;
+    if (!sign(salted, "Client Key", 10, client) ||
+        !SHA256(client.bytes, kScramKeyLen, stored.bytes) ||
+        !sign(stored, auth.data(), auth.size(), proof) ||
+        !sign(salted, "Server Key", 10, server) ||
+        !sign(server, auth.data(), auth.size(), signature)) return {};
+    for (size_t i = 0; i < kScramKeyLen; ++i) proof.bytes[i] ^= client.bytes[i];
+    expected_server_signature.assign(reinterpret_cast<const char *>(signature.bytes), kScramKeyLen);
+    return final + ",p=" + base64_encode(proof.bytes, kScramKeyLen);
 }
 
-bool ScramAuth::verify_server_signature(const std::string& server_final_message) {
-    if (salted_password_cache.size() != 32 || auth_message.empty()) {
-        return false;
-    }
-
-    if (server_final_message.size() < 2 || server_final_message[0] != 'v' || server_final_message[1] != '=') {
-        return false;
-    }
-    std::string server_signature_b64 = server_final_message.substr(2);
-    std::string server_signature = base64_decode(server_signature_b64);
-
-    unsigned char server_key[32];
-    unsigned int len;
-    HMAC(EVP_sha256(), (const unsigned char*)salted_password_cache.data(), 32,
-         (const unsigned char*)"Server Key", 10,
-         server_key, &len);
-
-    unsigned char expected_server_signature[32];
-    HMAC(EVP_sha256(), server_key, 32,
-         (const unsigned char*)auth_message.data(), auth_message.size(),
-         expected_server_signature, &len);
-
-    if (server_signature.size() != 32) return false;
-    return CRYPTO_memcmp(server_signature.data(), expected_server_signature, 32) == 0;
+bool ScramAuth::verify_server_signature(const std::string& message) {
+    if (expected_server_signature.empty() || message.size() != 46 || message.compare(0, 2, "v=")) return false;
+    const std::string signature = base64_decode(message.substr(2));
+    return signature.size() == kScramKeyLen &&
+           CRYPTO_memcmp(signature.data(), expected_server_signature.data(), kScramKeyLen) == 0;
 }
 
 } // namespace protocol

@@ -1,3 +1,4 @@
+set_version("0.2.0")
 add_rules("mode.debug", "mode.release")
 
 add_rules("plugin.compile_commands.autoupdate", {outputdir = "build"})
@@ -10,9 +11,8 @@ target("wf_postgres")
     set_languages("cxx11")
     add_files("src/factory/*.cc", "src/client/*.cc", "src/protocol/*.cc", "src/auth/*.cc")
     add_headerfiles("include/(*.h)")
-    add_includedirs("include", "src/protocol", "src/auth")
     add_includedirs("src/factory", "src/client", "src/protocol", "src/auth", {public = false})
-    add_packages("workflow", "openssl3")
+    add_packages("workflow", "openssl3", {public = true})
     
     add_includedirs("include", {public = true})
 

@@ -15,7 +15,7 @@ struct Result {
     int error = 0;
     bool sql_error = false;
     int pid = 0;
-    long long value = -1;
+    int64_t value = -1;
 };
 
 static Result query(WFPostgresConnection& conn, const std::string& sql, int keepalive = -2,
@@ -29,9 +29,9 @@ static Result query(WFPostgresConnection& conn, const std::string& sql, int keep
         result.sql_error = task->get_resp()->is_error();
         result.pid = task->get_resp()->get_backend_pid();
         if (result.state == WFT_STATE_SUCCESS && !result.sql_error) {
-            PostgresResultCursor cursor(task->get_resp());
-            std::vector<PostgresCell> row;
-            if (cursor.fetch_row(row)) result.value = row[0].as_int();
+            PostgresResultCursor cursor(*task->get_resp());
+            std::vector<PostgresCellView> row;
+            if (cursor.fetch_row(row) == PostgresFetch::Row && !row.empty()) row[0].try_get(result.value);
         }
         done.done();
     };
@@ -89,8 +89,19 @@ static void server_expiry(const std::string& url)
 {
     WFPostgresConnection conn(82004);
     conn.init(url);
-    require(ok(query(conn, "SET idle_session_timeout='100ms'")), "server timeout setup failed");
+    const auto version = query(conn, "SHOW server_version_num");
+    require(ok(version) && version.value > 0, "server version unavailable");
+    if (version.value >= 140000)
+        require(ok(query(conn, "SET idle_session_timeout='100ms'")), "server timeout setup failed");
     auto before = query(conn, "SELECT pg_backend_pid()");
+    require(ok(before) && before.pid > 0, "idle backend unavailable");
+    if (version.value < 140000) {
+        WFPostgresConnection observer(82011);
+        require(observer.init(url) == 0, "observer setup failed");
+        auto killed = query(observer, "SELECT pg_terminate_backend(" + std::to_string(before.pid) + ")::int");
+        require(ok(killed) && killed.value == 1, "idle backend termination failed");
+        disconnect(observer);
+    }
     std::this_thread::sleep_for(std::chrono::milliseconds(350));
     auto after = query(conn, "SELECT 7");
     require(ok(after) && after.value == 7 && after.pid != before.pid, "server expiry idle reconnect failed");
@@ -129,8 +140,18 @@ static void transaction_series(const std::string& url)
     series->start();
     done.wait();
     require(rejected == 2, "transaction continuation not rejected");
-    require(query(observer, "SELECT nextval('" + sequence + "')").value == 1,
+    auto late_body = query(conn, "SELECT nextval('" + sequence + "')");
+    require(late_body.state == WFT_STATE_SYS_ERROR && late_body.error == ECONNRESET,
+            "new transaction body bypassed continuity protection after rejected COMMIT");
+    auto untouched = query(observer, "SELECT nextval('" + sequence + "')");
+    require(ok(untouched) && untouched.value == 1,
             "rejected continuation SQL executed on replacement backend");
+    disconnect(conn);
+    require(conn.get_last_transaction_state() == 'I' && !conn.outcome_unknown(),
+            "explicit disconnect did not reset lost transaction state");
+    auto recovered = query(conn, "SELECT nextval('" + sequence + "')");
+    require(ok(recovered) && recovered.value == 2,
+            "explicit reset did not execute the next request exactly once");
     require(ok(query(observer, "DROP SEQUENCE " + sequence)), "continuation probe cleanup failed");
     disconnect(observer);
     disconnect(conn);
@@ -156,6 +177,7 @@ static void unknown_outcome(const std::string& url)
     conn.init(url);
     require(ok(query(conn, "SELECT 7")), "unknown outcome setup failed");
     require(!ok(query(conn, "SELECT pg_terminate_backend(pg_backend_pid())")), "backend termination unexpectedly succeeded");
+    require(conn.outcome_unknown(), "execution uncertainty not exposed");
     auto after = query(conn, "SELECT 7");
     require(after.state == WFT_STATE_SYS_ERROR && after.error == ECONNRESET, "ambiguous transport failure allowed automatic continuation");
     disconnect(conn);
@@ -169,13 +191,10 @@ static void notification_expiry(const std::string& url)
     require(ok(query(conn, "LISTEN reconnect_notification", 100)), "LISTEN setup failed");
     std::this_thread::sleep_for(std::chrono::milliseconds(350));
     WFFacilities::WaitGroup done(1);
-    auto *wait = conn.create_query_task("", [&](WFPostgresTask *t) {
+    auto *wait = conn.create_notify_task(1000, [&](WFPostgresTask *t) {
         require(t->get_state() == WFT_STATE_SYS_ERROR && t->get_error() == ECONNRESET, "notification wait continued after subscription loss");
         done.done();
     });
-    wait->get_req()->set_wait_notification(true);
-    wait->get_resp()->set_notify_mode(true);
-    wait->set_receive_timeout(1000);
     wait->start();
     done.wait();
     disconnect(conn);
@@ -187,10 +206,21 @@ static void failed_transaction(const std::string& url)
     WFPostgresConnection conn(82009);
     conn.init(url);
     require(ok(query(conn, "BEGIN")), "failed transaction setup failed");
-    auto error = query(conn, "SELECT 1/0");
+    auto error = query(conn, "SELECT 1/0", 60000);
     require(error.state == WFT_STATE_SUCCESS && error.sql_error && conn.is_transaction_failed(), "failed transaction E was not recorded");
+    require(conn.get_transaction_error().sql_state == "22012", "original division error not retained");
     auto after = query(conn, "SELECT 7");
     require(after.state == WFT_STATE_SYS_ERROR && after.error == ECONNRESET, "failed transaction socket disposal erased continuity protection");
+    auto rollback = query(conn, "ROLLBACK");
+    require(rollback.state == WFT_STATE_SYS_ERROR && rollback.error == ECONNRESET,
+            "ROLLBACK ran on a replacement backend after failed transaction disposal");
+    require(conn.is_transaction_failed() && conn.get_transaction_error().sql_state == "22012",
+            "rejected continuation erased the original transaction error");
+    disconnect(conn);
+    require(!conn.is_transaction_failed() && !conn.outcome_unknown() &&
+            conn.get_transaction_error().sql_state.empty(), "explicit reset retained failed transaction state");
+    auto recovered = query(conn, "SELECT 7");
+    require(ok(recovered) && recovered.value == 7, "failed transaction did not recover after explicit reset");
     disconnect(conn);
     std::cout << "PASS failed transaction protection\n";
 }

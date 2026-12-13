@@ -2,6 +2,7 @@
 #include <string>
 #include <vector>
 #include <atomic>
+#include <unistd.h>
 #include "workflow/WFFacilities.h"
 #include "WFPostgresConnection.h"
 
@@ -25,43 +26,36 @@ void cb_insert(WFPostgresTask *task) {
 }
 
 int main(int argc, char *argv[]) {
-    std::string url = "postgres://wf_tester:wf_secret@127.0.0.1:5433/wf_testdb";
-    if (argc > 1) {
-        url = argv[1];
-    }
-
-    WFFacilities::WaitGroup wg(1);
-    
-    auto cb_setup = [&url, &wg](WFPostgresTask *task) {
-        if (task->get_state() != WFT_STATE_SUCCESS || task->get_resp()->is_error()) {
-            std::cerr << "Setup failed!" << std::endl;
-            wg.done();
-            return;
-        }
-        
-        WFFacilities::WaitGroup insert_wg(90);
-        
-        for (int i = 0; i < 90; i++) {
-            WFPostgresTask *insert_task = WFPostgresTaskFactory::create_postgres_task(url, 0, [&insert_wg, i](WFPostgresTask *t){
-                cb_insert(t);
-                insert_wg.done();
-            });
-            std::vector<std::string> params = {std::to_string(i)};
-            insert_task->get_req()->set_query("INSERT INTO test_matrix (val) VALUES ($1);", params);
-            insert_task->start();
-        }
-        
-        insert_wg.wait();
-        std::cout << "Inserts completed. Success: " << success_count << ", Fails: " << fail_count << std::endl;
-        wg.done();
-    };
+    if (argc != 2) return 2;
+    const std::string url = argv[1];
 
     WFPostgresConnection setup_conn(1);
-    setup_conn.init(url);
-    WFPostgresTask *setup_task = setup_conn.create_query_task("CREATE TABLE IF NOT EXISTS test_matrix (id SERIAL PRIMARY KEY, val TEXT); TRUNCATE test_matrix;", cb_setup);
-    setup_task->start();
+    if (setup_conn.init(url) != 0) return 1;
+    auto exec = [&](const std::string& sql) {
+        WFFacilities::WaitGroup wg(1);
+        bool ok = false;
+        setup_conn.create_query_task(sql, [&](WFPostgresTask *task) {
+            ok = task->get_state() == WFT_STATE_SUCCESS && !task->get_resp()->is_error();
+            wg.done();
+        })->start();
+        wg.wait();
+        return ok;
+    };
 
-    wg.wait();
+    const std::string table = "wfpg_matrix_" + std::to_string(getpid());
+    if (!exec("CREATE TABLE " + table + " (val TEXT PRIMARY KEY)")) return 1;
+    const std::string insert = "INSERT INTO " + table + " (val) VALUES ($1)";
+    WFFacilities::WaitGroup inserts(90);
+    for (int i = 0; i < 90; ++i) {
+        auto *task = WFPostgresTaskFactory::create_postgres_task(url, 0, [&](WFPostgresTask *t) {
+            cb_insert(t);
+            inserts.done();
+        });
+        task->get_req()->set_query(insert, std::vector<std::string>{std::to_string(i)});
+        task->start();
+    }
+    inserts.wait();
+    if (!exec("DROP TABLE " + table)) return 1;
     if (success_count.load() != 90 || fail_count.load() != 0) {
         std::cerr << "Integration test failed: success_count=" << success_count << ", fail_count=" << fail_count << std::endl;
         return 1;

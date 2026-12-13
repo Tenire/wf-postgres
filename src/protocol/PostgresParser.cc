@@ -11,7 +11,6 @@
 #include "PostgresWireUtil.h"
 #include <arpa/inet.h>
 #include <string.h>
-#include <endian.h>
 
 namespace wfpg {
 namespace protocol {
@@ -133,6 +132,8 @@ int PostgresParser::parse_row_description(const uint8_t *data, size_t len, std::
     if (len < 2 || !fields) return -1;
     fields->clear();
     int16_t num_fields = PostgresWireUtil::read_int16(data);
+    if (num_fields < 0 || static_cast<size_t>(num_fields) > (len - 2) / 19) return -1;
+    fields->reserve(num_fields);
     const uint8_t *ptr = data + 2;
     const uint8_t *frame_end = data + len;
     for (int i = 0; i < num_fields; i++) {
@@ -151,46 +152,15 @@ int PostgresParser::parse_row_description(const uint8_t *data, size_t len, std::
         f.type_size = PostgresWireUtil::read_uint16(ptr); ptr += 2;
         f.type_modifier = PostgresWireUtil::read_uint32(ptr); ptr += 4;
         f.format = PostgresWireUtil::read_uint16(ptr); ptr += 2;
-        fields->push_back(f);
+        if (f.format != 0 && f.format != 1) return -1;
+        fields->push_back(std::move(f));
     }
-    return 0;
+    return ptr == frame_end ? 0 : -1;
 }
 
 int PostgresParser::parse_command_complete(const uint8_t *data, size_t len, std::string *command_tag) {
-    if (len > 0 && command_tag) {
-        const uint8_t* null_pos = (const uint8_t*)memchr(data, '\0', len);
-        if (null_pos) {
-            *command_tag = std::string((const char*)data, null_pos - data);
-        }
-    }
-    return 0;
-}
-
-int PostgresParser::parse_data_row(const uint8_t *data, size_t len, std::vector<PostgresCell> *row, const std::vector<PostgresField>& fields) {
-    if (len < 2 || !row) return -1;
-    int16_t num_cols = PostgresWireUtil::read_int16(data);
-    const uint8_t *p = data + 2;
-    const uint8_t *end = data + len;
-    
-    if (num_cols < 0 || (size_t)num_cols > fields.size()) return -1;
-
-    for (int i = 0; i < num_cols; i++) {
-        if (p + 4 > end) return -1;
-        int32_t col_len = PostgresWireUtil::read_int32(p);
-        p += 4;
-        
-        const PostgresField *field_ptr = &fields[i];
-        
-        if (col_len == -1) {
-            row->push_back({nullptr, 0, true, field_ptr});
-        } else if (col_len >= 0) {
-            if ((size_t)(end - p) < (size_t)col_len) return -1;
-            row->push_back({p, (size_t)col_len, false, field_ptr});
-            p += col_len;
-        } else {
-            return -1;
-        }
-    }
+    if (!command_tag || len < 2 || memchr(data, '\0', len) != data + len - 1) return -1;
+    command_tag->assign(reinterpret_cast<const char *>(data), len - 1);
     return 0;
 }
 

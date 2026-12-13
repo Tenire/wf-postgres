@@ -2,6 +2,7 @@
 #define _WFPOSTGRESCONNECTION_H_
 
 #include <string>
+#include <memory>
 #include <type_traits>
 #include <openssl/ssl.h>
 #include "workflow/URIParser.h"
@@ -10,7 +11,7 @@
 
 namespace wfpg {
 
-namespace protocol { class ComplexPostgresTask; }
+namespace protocol { struct PostgresConfig; struct SessionState; }
 
 class WFPostgresConnection
 {
@@ -22,13 +23,7 @@ public:
 
     int init(const std::string& url, SSL_CTX *ssl_ctx);
 
-    void deinit() {
-        if (this->owns_ssl_ctx && this->ssl_ctx) {
-            SSL_CTX_free(this->ssl_ctx);
-            this->ssl_ctx = NULL;
-            this->owns_ssl_ctx = false;
-        }
-    }
+    void deinit();
     WFPostgresTask *create_query_task(const std::string& query,
                                       postgres_callback_t callback);
 
@@ -60,44 +55,26 @@ public:
     }
 
     WFPostgresTask *create_disconnect_task(postgres_callback_t callback);
+    WFPostgresTask *create_notify_task(int timeout_ms, postgres_callback_t callback);
 
     // Cancel running query on this connection without exposing raw pid/secret
     WFPostgresTask *create_cancel_task(postgres_callback_t callback);
 
-    char get_last_transaction_state() const { return this->last_tx_state_; }
-    bool in_transaction() const { return this->last_tx_state_ == 'T'; }
-    bool is_transaction_failed() const { return this->last_tx_state_ == 'E'; }
+    char get_last_transaction_state() const;
+    bool in_transaction() const { return get_last_transaction_state() == 'T'; }
+    bool is_transaction_failed() const { return get_last_transaction_state() == 'E'; }
+    bool outcome_unknown() const;
+    protocol::PostgresError get_transaction_error() const;
+    int32_t get_backend_pid() const;
+    std::string get_backend_secret_data() const;
 
-    int32_t get_backend_pid() const { return this->backend_pid_; }
-    const std::string& get_backend_secret_data() const { return this->backend_secret_data_; }
-
-    void set_last_transaction_state(char state) { this->last_tx_state_ = state; }
-    void set_ssl_ctx(WFPostgresTask *task) const;
+    explicit WFPostgresConnection(int id) : id_(id) {}
 
 private:
-    friend class protocol::ComplexPostgresTask;
-
-protected:
-    ParsedURI uri;
-    SSL_CTX *ssl_ctx;
-    bool owns_ssl_ctx;
-    int id;
-    char last_tx_state_;
-    int32_t backend_pid_;
-    std::string backend_secret_data_;
-    std::string raw_url_;
-
-public:
-    WFPostgresConnection(int id) { 
-        this->id = id; 
-        this->ssl_ctx = NULL;
-        this->owns_ssl_ctx = false;
-        this->last_tx_state_ = 'I';
-        this->backend_pid_ = 0;
-    }
-    virtual ~WFPostgresConnection() { 
-        this->deinit();
-    }
+    int id_;
+    ParsedURI uri_;
+    std::shared_ptr<const protocol::PostgresConfig> config_;
+    std::shared_ptr<protocol::SessionState> session_;
 };
 
 } // namespace wfpg

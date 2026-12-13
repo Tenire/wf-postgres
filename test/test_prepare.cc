@@ -32,10 +32,12 @@ int test_prepare_integration(const std::string& url) {
             return;
         }
 
-        PostgresResultCursor cursor(resp);
-        std::vector<PostgresCell> row;
-        if (cursor.fetch_row(row) && row.size() == 2) {
-            if (row[0].as_string() == "42" && row[1].as_string() == "workflow-postgres") {
+        PostgresResultCursor cursor(*resp);
+        std::vector<PostgresCellView> row;
+        if (cursor.fetch_row(row) == PostgresFetch::Row && row.size() == 2) {
+            int32_t id;
+            std::string text;
+            if (row[0].try_get(id) && id == 42 && row[1].try_get(text) && text == "workflow-postgres") {
                 test_result = 0; // Success
             }
         }

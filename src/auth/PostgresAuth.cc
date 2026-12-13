@@ -9,6 +9,7 @@
 
 #include "PostgresAuth.h"
 #include "ScramAuth.h"
+#include "PostgresResponse.h"
 #include "PostgresWireUtil.h"
 #include <openssl/evp.h>
 #include "WFPostgresError.h"
@@ -16,10 +17,49 @@
 namespace wfpg {
 namespace protocol {
 
-PostgresAuth::PostgresAuth() : scram_auth_(nullptr) {}
+PostgresAuth::PostgresAuth() : state_(State::Initial) {}
+PostgresAuth::~PostgresAuth() = default;
 
-PostgresAuth::~PostgresAuth() {
-    delete scram_auth_;
+PostgresAuth::Outcome PostgresAuth::outcome() const {
+    switch (state_) {
+    case State::ScramContinue: return Outcome::Continue;
+    case State::Complete: return Outcome::Complete;
+    case State::Failed: return Outcome::Failed;
+    default: return Outcome::Receive;
+    }
+}
+
+PostgresAuth::Outcome PostgresAuth::fail(PostgresResponse *resp, const std::string& message, int error) {
+    state_ = State::Failed;
+    scram_.reset();
+    server_first_message_.clear();
+    resp->set_error_fatal(message);
+    resp->set_internal_error(error);
+    return Outcome::Failed;
+}
+
+std::string PostgresAuth::prepare_client_final() {
+    if (state_ != State::ScramContinue) return std::string();
+    std::string message = scram_->generate_client_final_message(server_first_message_);
+    server_first_message_.clear();
+    if (message.empty()) {
+        state_ = State::Failed;
+        scram_.reset();
+    } else {
+        state_ = State::ScramFinalSent;
+    }
+    return message;
+}
+
+bool PostgresAuth::finish(PostgresResponse *resp) {
+    if (state_ != State::Authenticated) {
+        fail(resp, "ReadyForQuery before authentication completed",
+             scram_ ? WFT_ERR_POSTGRES_AUTH_FAILED : WFT_ERR_POSTGRES_PROTOCOL_ERROR);
+        return false;
+    }
+    state_ = State::Complete;
+    scram_.reset();
+    return true;
 }
 
 static std::string pg_md5_encrypt(const std::string& user, const std::string& pass, const std::string& salt)
@@ -53,113 +93,100 @@ static std::string pg_md5_encrypt(const std::string& user, const std::string& pa
     return std::string("md5") + std::string(hex2, 32);
 }
 
-int PostgresAuth::process_auth_request(const uint8_t *payload, size_t payload_size, PostgresResponse *resp) {
+PostgresAuth::Outcome PostgresAuth::process_auth_request(const uint8_t *payload, size_t payload_size, PostgresResponse *resp) {
     if (payload_size < 4) {
-        resp->set_error_fatal("Authentication frame too short");
-        return -1;
+        return fail(resp, "Authentication frame too short", WFT_ERR_POSTGRES_PROTOCOL_ERROR);
     }
 
     uint32_t auth_type = PostgresWireUtil::read_uint32(payload);
     const uint8_t *p = payload + 4;
     const uint8_t *end = payload + payload_size;
+    std::string feedback_msg;
 
-    if (auth_type == 0) { // AuthenticationOk
-        return 0;
-    } else if (auth_type == 3) { // CleartextPassword
-        std::string auth_payload = resp->get_pass();
-        auth_payload.push_back('\0');
-        std::string feedback_msg;
-        feedback_msg.append("p", 1);
-        PostgresWireUtil::write_uint32(feedback_msg, 4 + auth_payload.size());
-        feedback_msg += auth_payload;
-        resp->feedback(feedback_msg.c_str(), feedback_msg.size());
-    } else if (auth_type == 5) { // AuthenticationMD5Password
-        if (end - p < 4) {
-            resp->set_error_fatal("AuthenticationMD5Password frame too short");
-            return -1;
+    if (auth_type == 0) {
+        if (p != end || (state_ != State::Initial && state_ != State::PasswordSent &&
+                         state_ != State::ScramVerified)) {
+            return fail(resp, "Unexpected AuthenticationOk", WFT_ERR_POSTGRES_AUTH_FAILED);
         }
-        std::string salt((const char*)p, 4);
-        std::string auth_payload = pg_md5_encrypt(resp->get_user(), resp->get_pass(), salt);
+        state_ = State::Authenticated;
+        return Outcome::Receive;
+    }
+
+    if (auth_type == 11) {
+        if (state_ != State::ScramFirstSent) {
+            return fail(resp, "Unexpected AuthenticationSASLContinue", WFT_ERR_POSTGRES_PROTOCOL_ERROR);
+        }
+        server_first_message_.assign(reinterpret_cast<const char *>(p), end - p);
+        state_ = State::ScramContinue;
+        return Outcome::Continue;
+    }
+
+    if (auth_type == 12) {
+        if (state_ != State::ScramFinalSent) {
+            return fail(resp, "Unexpected AuthenticationSASLFinal", WFT_ERR_POSTGRES_PROTOCOL_ERROR);
+        }
+        if (!scram_->verify_server_signature(std::string(reinterpret_cast<const char *>(p), end - p))) {
+            return fail(resp, "SCRAM server signature verification failed", WFT_ERR_POSTGRES_AUTH_FAILED);
+        }
+        state_ = State::ScramVerified;
+        return Outcome::Receive;
+    }
+
+    if (state_ != State::Initial) {
+        return fail(resp, "Unexpected authentication request", WFT_ERR_POSTGRES_PROTOCOL_ERROR);
+    }
+
+    if (auth_type == 3 || auth_type == 5) {
+        if ((auth_type == 3 && p != end) || (auth_type == 5 && end - p != 4)) {
+            return fail(resp, "Invalid password authentication frame", WFT_ERR_POSTGRES_PROTOCOL_ERROR);
+        }
+        std::string auth_payload = auth_type == 3 ? resp->get_pass() :
+            pg_md5_encrypt(resp->get_user(), resp->get_pass(), std::string(reinterpret_cast<const char *>(p), 4));
         auth_payload.push_back('\0');
-        std::string feedback_msg;
-        feedback_msg.append("p", 1);
+        feedback_msg.push_back('p');
         PostgresWireUtil::write_uint32(feedback_msg, 4 + auth_payload.size());
         feedback_msg += auth_payload;
-        resp->feedback(feedback_msg.c_str(), feedback_msg.size());
-    } else if (auth_type == 10) { // AuthenticationSASL
+        state_ = State::PasswordSent;
+    } else if (auth_type == 10) {
         bool supports_scram_sha_256 = false;
         while (p < end && *p != '\0') {
-            std::string mech;
-            if (!PostgresWireUtil::read_cstring(p, end, &mech)) break;
-            if (mech == "SCRAM-SHA-256") supports_scram_sha_256 = true;
+            std::string mechanism;
+            if (!PostgresWireUtil::read_cstring(p, end, &mechanism)) {
+                return fail(resp, "Invalid AuthenticationSASL mechanisms", WFT_ERR_POSTGRES_PROTOCOL_ERROR);
+            }
+            if (mechanism == "SCRAM-SHA-256") supports_scram_sha_256 = true;
         }
-
+        if (p == end || p + 1 != end) {
+            return fail(resp, "Invalid AuthenticationSASL mechanisms", WFT_ERR_POSTGRES_PROTOCOL_ERROR);
+        }
         if (!supports_scram_sha_256) {
-            resp->set_error_fatal("Server does not support SCRAM-SHA-256");
-            resp->set_internal_error(WFT_ERR_POSTGRES_UNSUPPORTED_AUTH);
-            return -1;
+            return fail(resp, "Server does not support SCRAM-SHA-256", WFT_ERR_POSTGRES_UNSUPPORTED_AUTH);
         }
 
-        if (!scram_auth_) scram_auth_ = new ScramAuth();
-        scram_auth_->init(resp->get_user(), resp->get_pass());
-
-        std::string mechanism = "SCRAM-SHA-256";
-        std::string client_first_message_bare = scram_auth_->generate_client_first_message();
-        
-        if (client_first_message_bare.empty()) {
-            resp->set_error_fatal("Failed to generate SCRAM client first message (RNG failure)");
-            return -1;
+        scram_.reset(new ScramAuth());
+        scram_->init(resp->get_user(), resp->get_pass());
+        std::string client_first = scram_->generate_client_first_message();
+        if (client_first.empty()) {
+            return fail(resp, "Failed to generate SCRAM client first message (RNG failure)", WFT_ERR_POSTGRES_AUTH_FAILED);
         }
-
-        std::string client_first_message_full = "n,," + client_first_message_bare;
-
-        std::string auth_payload = mechanism;
+        client_first.insert(0, "n,,");
+        std::string auth_payload = "SCRAM-SHA-256";
         auth_payload.push_back('\0');
-        PostgresWireUtil::write_uint32(auth_payload, client_first_message_full.size());
-        auth_payload += client_first_message_full;
-
-        std::string feedback_msg;
-        feedback_msg.append("p", 1);
+        PostgresWireUtil::write_uint32(auth_payload, client_first.size());
+        auth_payload += client_first;
+        feedback_msg.push_back('p');
         PostgresWireUtil::write_uint32(feedback_msg, 4 + auth_payload.size());
         feedback_msg += auth_payload;
-
-        resp->feedback(feedback_msg.c_str(), feedback_msg.size());
-    } else if (auth_type == 11) { // AuthenticationSASLContinue
-        std::string server_first_message((const char*)p, end - p);
-        if (!scram_auth_) {
-            resp->set_error_fatal("Unexpected SASLContinue without SCRAM state");
-            return -1;
-        }
-        std::string client_final_message = scram_auth_->generate_client_final_message(server_first_message);
-
-        if (client_final_message.empty()) {
-            resp->set_error_fatal("SCRAM client final message generation failed (invalid server nonce or PBKDF2 error)");
-            return -1;
-        }
-
-        std::string auth_payload = client_final_message;
-        std::string feedback_msg;
-        feedback_msg.append("p", 1);
-        PostgresWireUtil::write_uint32(feedback_msg, 4 + auth_payload.size());
-        feedback_msg += auth_payload;
-
-        resp->feedback(feedback_msg.c_str(), feedback_msg.size());
-    } else if (auth_type == 12) { // AuthenticationSASLFinal
-        std::string server_final_message((const char*)p, end - p);
-        if (!scram_auth_) {
-            resp->set_error_fatal("Unexpected SASLFinal without SCRAM state");
-            return -1;
-        }
-        if (!scram_auth_->verify_server_signature(server_final_message)) {
-            resp->set_error_fatal("SCRAM server signature verification failed");
-            return -1;
-        }
+        state_ = State::ScramFirstSent;
     } else {
-        resp->set_error_fatal("Unsupported authentication request type: " + std::to_string(auth_type));
-        resp->set_internal_error(WFT_ERR_POSTGRES_UNSUPPORTED_AUTH);
-        return -1;
+        return fail(resp, "Unsupported authentication request type: " + std::to_string(auth_type),
+                    WFT_ERR_POSTGRES_UNSUPPORTED_AUTH);
     }
-    return 0;
+
+    if (resp->feedback(feedback_msg.data(), feedback_msg.size()) != static_cast<int>(feedback_msg.size())) {
+        return fail(resp, "Failed to send authentication response", WFT_ERR_POSTGRES_PROTOCOL_ERROR);
+    }
+    return Outcome::Receive;
 }
 
 } // namespace protocol

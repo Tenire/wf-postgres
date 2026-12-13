@@ -15,9 +15,9 @@ int main(int argc, char *argv[])
 
     WFFacilities::WaitGroup wait_group(1);
     WFPostgresConnection conn(1);
-    conn.init(argv[1]);
+    if (conn.init(argv[1]) != 0) return 1;
 
-    auto* t1 = conn.create_query_task("DROP TABLE IF EXISTS wfpg_tag_test; CREATE TABLE wfpg_tag_test (id INT);", [&conn, &wait_group](WFPostgresTask *task) {
+    auto* t1 = conn.create_query_task("CREATE TEMP TABLE wfpg_tag_test (id INT);", [&conn, &wait_group](WFPostgresTask *task) {
         if (task->get_state() != WFT_STATE_SUCCESS || task->get_resp()->is_error()) {
             std::cerr << "Init failed\n";
             wait_group.done(); return;
@@ -28,7 +28,7 @@ int main(int argc, char *argv[])
                 std::cerr << "INSERT query failed\n";
                 wait_group.done(); return;
             }
-            PostgresResultCursor cursor(task->get_resp());
+            PostgresResultCursor cursor(*task->get_resp());
             if (cursor.get_command() == "INSERT" && cursor.get_affected_rows() == 2 && cursor.get_insert_oid() == 0) success_count++;
             else std::cerr << "INSERT failed: " << cursor.get_command() << " " << cursor.get_affected_rows() << " " << cursor.get_insert_oid() << "\n";
 
@@ -37,7 +37,7 @@ int main(int argc, char *argv[])
                     std::cerr << "UPDATE query failed\n";
                     wait_group.done(); return;
                 }
-                PostgresResultCursor cursor(task->get_resp());
+                PostgresResultCursor cursor(*task->get_resp());
                 if (cursor.get_command() == "UPDATE" && cursor.get_affected_rows() == 1) success_count++;
                 else std::cerr << "UPDATE failed: " << cursor.get_command() << " " << cursor.get_affected_rows() << "\n";
 
@@ -46,7 +46,7 @@ int main(int argc, char *argv[])
                         std::cerr << "DELETE query failed\n";
                         wait_group.done(); return;
                     }
-                    PostgresResultCursor cursor(task->get_resp());
+                    PostgresResultCursor cursor(*task->get_resp());
                     if (cursor.get_command() == "DELETE" && cursor.get_affected_rows() == 1) success_count++;
                     else std::cerr << "DELETE failed: " << cursor.get_command() << " " << cursor.get_affected_rows() << "\n";
 
@@ -55,9 +55,7 @@ int main(int argc, char *argv[])
                             std::cerr << "SELECT query failed\n";
                             wait_group.done(); return;
                         }
-                        PostgresResultCursor cursor(task->get_resp());
-                        std::vector<std::vector<PostgresCell>> rows;
-                        cursor.fetch_all(rows);
+                        PostgresResultCursor cursor(*task->get_resp());
                         if (cursor.get_command() == "SELECT" && cursor.get_affected_rows() == 1) success_count++;
                         else std::cerr << "SELECT failed: " << cursor.get_command() << " " << cursor.get_affected_rows() << "\n";
                         wait_group.done();

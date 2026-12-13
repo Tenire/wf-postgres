@@ -15,7 +15,7 @@ int main(int argc, char *argv[])
 
     WFFacilities::WaitGroup wait_group(1);
     WFPostgresConnection conn(1);
-    conn.init(argv[1]);
+    if (conn.init(argv[1]) != 0) return 1;
 
     auto* task = conn.create_query_task(
         "DO $$ BEGIN RAISE WARNING 'wfpg warning'; END $$;",

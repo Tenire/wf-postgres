@@ -1,21 +1,21 @@
 #include "PostgresTask.h"
-#include "WFPostgresConnection.h"
+#include "PostgresSession.h"
+#include <atomic>
+#include <arpa/inet.h>
 #include <openssl/ssl.h>
 #include <openssl/x509v3.h>
 #include <openssl/err.h>
 #include <errno.h>
-#include "workflow/RouteManager.h"
 #include "PostgresSSLMessage.h"
+#include "PostgresWireUtil.h"
+#include "PostgresAuth.h"
 #include "workflow/WFTaskFactory.h"
 #include "workflow/URIParser.h"
-#include "workflow/StringUtil.h"
 #include "workflow/WFTask.h"
 #include "WFPostgresError.h"
 #include "workflow/WFConnection.h"
 #include "workflow/SSLWrapper.h"
-#include "workflow/WFGlobal.h"
-#include <algorithm>
-#include <map>
+#include <memory>
 
 #define POSTGRES_KEEPALIVE_DEFAULT     (30 * 1000)
 #define POSTGRES_KEEPALIVE_TRANSACTION (3600 * 1000)
@@ -24,140 +24,58 @@ namespace wfpg {
 namespace protocol {
 namespace {
 
-enum PostgresProtocolState {
-    PG_PROTOCOL_READY = 0,
-    PG_PROTOCOL_COPY_IN = 1,
-    PG_PROTOCOL_NOTIFY_WAIT = 2,
-    PG_PROTOCOL_BROKEN = 3
+enum PostgresConnectionState {
+    PG_CONN_STATE_INIT = 0,
+    PG_CONN_STATE_SSL_HANDSHAKE = 1,
+    PG_CONN_STATE_STARTUP = 2,
+    PG_CONN_STATE_READY = 3
 };
 
-// Stored on the logical route, which survives idle socket removal.
-enum PostgresContinuityState {
-    PG_CONTINUITY_NEW = 0,
-    PG_CONTINUITY_IDLE = 'I',
-    PG_CONTINUITY_UNKNOWN = -1
+using Continuity = SessionState::Continuity;
+
+struct PostgresAuthResult {
+    enum class Outcome { Continue, Failed };
+    Outcome outcome = Outcome::Continue;
+    int error = 0;
+
+    void fail(int code) { outcome = Outcome::Failed; error = code; }
 };
 
-struct PostgresConnection : public WFConnection
-{
+class PostgresSASLResponse : public ::protocol::ProtocolMessage {
+public:
+    void set_payload(const std::string& client_final_message) {
+        buf_.clear();
+        buf_.push_back('p');
+        PostgresWireUtil::write_uint32(buf_, 4 + client_final_message.size());
+        buf_ += client_final_message;
+    }
+
+protected:
+    virtual int encode(struct iovec vectors[], int max) override {
+        vectors[0].iov_base = (void *)buf_.data();
+        vectors[0].iov_len = buf_.size();
+        return 1;
+    }
+
+private:
+    std::string buf_;
+};
+
+struct ConnectionState {
+    explicit ConnectionState(SSL *transport) : ssl(transport) {
+        static std::atomic<uint64_t> next{1};
+        id = next.fetch_add(1, std::memory_order_relaxed);
+    }
+    ~ConnectionState() { SSL_free(ssl); }
+
+    uint64_t id;
     SSL *ssl;
-    int state;
-    PostgresProtocolState protocol_state;
-    ::protocol::SSLWrapper *wrapper;
-    int32_t backend_pid;
-    int32_t backend_secret;
+    PostgresConnectionState state = PG_CONN_STATE_INIT;
+    std::unique_ptr<PostgresAuth> auth_continuation;
+    int32_t backend_pid = 0;
+    int32_t backend_secret = 0;
     std::string backend_secret_data;
-    SSL_CTX *ssl_ctx;
-
-    PostgresConnection(SSL *s) : 
-        ssl(s), state(0), protocol_state(PG_PROTOCOL_READY), 
-        wrapper(nullptr), backend_pid(0), backend_secret(0), ssl_ctx(NULL)
-    {
-    }
-    virtual ~PostgresConnection()
-    {
-        if (wrapper) delete wrapper;
-        if (ssl) SSL_free(ssl);
-    }
 };
-
-static void parse_query(const char* query, std::map<std::string, std::string>& query_map) {
-    if (!query) return;
-    auto orig_map = URIParser::split_query(query);
-    for (auto& kv : orig_map) {
-        std::string key = kv.first;
-        std::transform(key.begin(), key.end(), key.begin(), ::tolower);
-        StringUtil::url_decode(kv.second);
-        query_map[key] = kv.second;
-    }
-}
-
-static bool is_ssl_required(const ParsedURI& uri, const std::map<std::string, std::string>& query_map) {
-    if (uri.scheme && strcasecmp(uri.scheme, "postgresqls") == 0) {
-        return true;
-    }
-    auto it = query_map.find("sslmode");
-    if (it != query_map.end() && (it->second == "require" || it->second == "verify-ca" || it->second == "verify-full")) {
-        return true;
-    }
-    return false;
-}
-
-static bool setup_ssl_ctx(SSL_CTX*& ssl_ctx, bool& owns_ssl_ctx, const ParsedURI& uri, const std::map<std::string, std::string>& query_map, bool default_verify_none, int& state, int& error) {
-    auto sslmode_it = query_map.find("sslmode");
-    bool verify_peer = (sslmode_it != query_map.end() && (sslmode_it->second == "verify-full" || sslmode_it->second == "verify-ca"));
-    
-    if (verify_peer || default_verify_none) {
-        ssl_ctx = SSL_CTX_new(TLS_client_method());
-        if (!ssl_ctx) {
-            state = WFT_STATE_TASK_ERROR;
-            error = WFT_ERR_POSTGRES_SSL_INIT_FAILED;
-            return false;
-        }
-        owns_ssl_ctx = true;
-
-        if (verify_peer) {
-            SSL_CTX_set_verify(ssl_ctx, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, NULL);
-            if (sslmode_it->second == "verify-full" && uri.host) {
-                X509_VERIFY_PARAM *param = SSL_CTX_get0_param(ssl_ctx);
-                X509_VERIFY_PARAM_set_hostflags(param, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
-            }
-            auto sslrootcert_it = query_map.find("sslrootcert");
-            if (sslrootcert_it != query_map.end()) {
-                if (SSL_CTX_load_verify_locations(ssl_ctx, sslrootcert_it->second.c_str(), NULL) != 1) {
-                    SSL_CTX_free(ssl_ctx);
-                    ssl_ctx = nullptr;
-                    owns_ssl_ctx = false;
-                    state = WFT_STATE_TASK_ERROR;
-                    error = WFT_ERR_POSTGRES_SSL_CERT_FAILED;
-                    return false;
-                }
-            }
-        } else if (default_verify_none) {
-            SSL_CTX_set_verify(ssl_ctx, SSL_VERIFY_NONE, NULL);
-        }
-    }
-    return true;
-}
-
-static void extract_auth_info(const ParsedURI& uri, std::string& user, std::string& pass, std::string& db) {
-    if (uri.userinfo) {
-        const char *colon = strchr(uri.userinfo, ':');
-        if (colon) {
-            user.assign(uri.userinfo, colon - uri.userinfo);
-            pass.assign(colon + 1);
-        } else {
-            user.assign(uri.userinfo);
-        }
-    }
-
-    if (uri.path && uri.path[0] == '/' && uri.path[1]) {
-        db.assign(uri.path + 1);
-    }
-
-    StringUtil::url_decode(user);
-    StringUtil::url_decode(pass);
-    StringUtil::url_decode(db);
-}
-
-static void extract_startup_params(
-    const std::map<std::string, std::string>& query_map,
-    std::map<std::string, std::string>& startup_params)
-{
-    startup_params["client_encoding"] = "UTF8";
-    
-    for (const auto& kv : query_map) {
-        if (kv.first == "client_encoding") {
-            startup_params["client_encoding"] = kv.second;
-        } else if (kv.first == "application_name" || kv.first == "options") {
-            startup_params[kv.first] = kv.second;
-        } else if (kv.first == "timezone") {
-            startup_params["TimeZone"] = kv.second;
-        } else if (kv.first.size() > 8 && kv.first.compare(0, 8, "pgparam.") == 0) {
-            startup_params[kv.first.substr(8)] = kv.second;
-        }
-    }
-}
 
 static SSL* create_ssl(SSL_CTX *ssl_ctx)
 {
@@ -189,7 +107,7 @@ static bool handle_starttls_transition(
     PostgresSSLResponse* ssl_resp, 
     bool verify_full, 
     const ParsedURI& uri, 
-    PostgresConnection*& conn, 
+    ConnectionState*& conn, 
     int& state, 
     int& error, 
     WFConnection* wf_conn) 
@@ -206,14 +124,22 @@ static bool handle_starttls_transition(
         if (verify_full && uri.host) {
             X509_VERIFY_PARAM *param = SSL_get0_param(ssl);
             X509_VERIFY_PARAM_set_hostflags(param, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
-            X509_VERIFY_PARAM_set1_host(param, uri.host, 0);
+            unsigned char address[16];
+            bool numeric = inet_pton(AF_INET, uri.host, address) == 1 || inet_pton(AF_INET6, uri.host, address) == 1;
+            int ok = numeric ? X509_VERIFY_PARAM_set1_ip_asc(param, uri.host)
+                             : X509_VERIFY_PARAM_set1_host(param, uri.host, 0);
+            if (!ok) {
+                SSL_free(ssl);
+                error = WFT_ERR_POSTGRES_SSL_CERT_FAILED;
+                return true;
+            }
         }
         SSL_set_connect_state(ssl);
 
-        auto *my_conn = new PostgresConnection(ssl);
-        my_conn->state = 1; // Handshake next
+        auto *my_conn = new ConnectionState(ssl);
+        my_conn->state = PG_CONN_STATE_SSL_HANDSHAKE; // Handshake next
         wf_conn->set_context(my_conn, [](void *ctx) {
-            delete (PostgresConnection *)ctx;
+            delete (ConnectionState *)ctx;
         });
         conn = my_conn;
         return false; // Continue with seq=1
@@ -224,130 +150,24 @@ static bool handle_starttls_transition(
     }
 }
 
-static ::protocol::ProtocolMessage* wrap_ssl(PostgresConnection* conn, ::protocol::ProtocolMessage* msg) {
-    if (!conn->wrapper) conn->wrapper = new ::protocol::SSLWrapper(msg, conn->ssl);
-    return (::protocol::ProtocolMessage*)conn->wrapper;
+static ::protocol::ProtocolMessage* wrap_ssl_slot(std::unique_ptr<::protocol::SSLWrapper>& slot, SSL* ssl, ::protocol::ProtocolMessage* msg) {
+    if (!slot) {
+        slot.reset(new ::protocol::SSLWrapper(msg, ssl));
+    } else {
+        *slot = ::protocol::SSLWrapper(msg, ssl);
+    }
+    return slot.get();
 }
 
-static bool handle_startup_auth_completion(
-    PostgresResponse* startup_resp, 
-    PostgresConnection*& conn, 
-    bool& is_user_request, 
-    int& state, 
-    int& error, 
-    ::WFConnection* wf_conn) 
-{
-    if (startup_resp->is_error()) {
-        state = WFT_STATE_TASK_ERROR;
-        int internal_err = startup_resp->get_internal_error();
-        if (internal_err != 0) {
-            error = internal_err;
-        } else {
-            const std::string& sql_state = startup_resp->get_sql_state();
-            if (sql_state == "28P01" || sql_state == "28000") {
-                error = WFT_ERR_POSTGRES_AUTH_FAILED;
-            } else {
-                error = WFT_ERR_POSTGRES_PROTOCOL_ERROR;
-            }
-        }
-        return true;
-    }
-    if (startup_resp->get_negotiated_protocol_version() != 0 &&
-        (startup_resp->get_negotiated_protocol_version() >> 16) != 3) {
-        state = WFT_STATE_TASK_ERROR;
-        error = WFT_ERR_POSTGRES_PROTOCOL_NOT_SUPPORTED; 
-        return true;
-    }
+static ConnectionState* ensure_postgres_connection(ConnectionState*& conn, ::WFConnection* wf_conn) {
     if (!conn) {
-        auto *my_conn = new PostgresConnection(nullptr);
+        auto *my_conn = new ConnectionState(nullptr);
         wf_conn->set_context(my_conn, [](void *ctx) {
-            delete (PostgresConnection *)ctx;
+            delete (ConnectionState *)ctx;
         });
         conn = my_conn;
     }
-    conn->backend_pid = startup_resp->get_backend_pid();
-    conn->backend_secret = startup_resp->get_backend_secret_key();
-    conn->backend_secret_data = startup_resp->get_backend_secret_data();
-    conn->state = 3; // Ready
-    is_user_request = true;
-    return false;
-}
-
-static bool check_reconnect_guard(
-    bool is_fixed_conn,
-    bool allow_idle_reconnect,
-    ::RouteManager::RouteTarget* target,
-    PostgresConnection* conn,
-    int& error_code)
-{
-    if (conn && conn->state == 3) {
-        if (is_fixed_conn && target && target->state != PG_CONTINUITY_NEW &&
-            !(allow_idle_reconnect && target->state == PG_CONTINUITY_IDLE)) {
-            target->state = PG_CONTINUITY_UNKNOWN;
-            error_code = ECONNRESET;
-            return false;
-        }
-        conn->state = 4;
-    }
-    return true;
-}
-
-static bool validate_request(PostgresConnection* conn, PostgresRequest* req, int& error_code) {
-    if (!conn) return true;
-
-    bool is_copy_task = req->is_copy() || req->is_copy_done() || req->is_copy_fail();
-    bool is_disconnect = req->is_disconnect();
-
-    if (conn->protocol_state == PG_PROTOCOL_BROKEN) {
-        error_code = EBADF;
-        return false;
-    } else if (conn->protocol_state == PG_PROTOCOL_COPY_IN) {
-        if (!is_copy_task && !is_disconnect) {
-            error_code = EPROTO;
-            return false;
-        }
-    } else if (conn->protocol_state == PG_PROTOCOL_NOTIFY_WAIT) {
-        if (!is_disconnect) {
-            error_code = EPROTO;
-            return false;
-        }
-    } else if (conn->protocol_state == PG_PROTOCOL_READY) {
-        if (is_copy_task) {
-            error_code = EPROTO;
-            return false;
-        }
-        if (req->is_wait_notification()) {
-            conn->protocol_state = PG_PROTOCOL_NOTIFY_WAIT;
-        }
-    }
-    return true;
-}
-
-static void update_after_response(PostgresConnection* conn, PostgresRequest* req, PostgresResponse* resp, int task_state) {
-    if (!conn) return;
-
-    if (resp) {
-        resp->set_backend_pid(conn->backend_pid);
-        resp->set_backend_secret_key(conn->backend_secret);
-        resp->set_backend_secret_data(conn->backend_secret_data);
-
-        // If it's a network error, or a protocol error (not just a SQL error response), break the connection
-        if (task_state != WFT_STATE_SUCCESS && !(task_state == WFT_STATE_TASK_ERROR && resp->is_error())) {
-            conn->protocol_state = PG_PROTOCOL_BROKEN;
-        } else {
-            if (resp->is_copy_in()) {
-                conn->protocol_state = PG_PROTOCOL_COPY_IN;
-            } else if (req && req->is_wait_notification()) {
-                conn->protocol_state = PG_PROTOCOL_READY;
-            } else if (resp->get_transaction_state() == 'I' ||
-                       resp->get_transaction_state() == 'T' ||
-                       resp->get_transaction_state() == 'E') {
-                conn->protocol_state = PG_PROTOCOL_READY;
-            }
-        }
-    } else if (task_state != WFT_STATE_SUCCESS) {
-        conn->protocol_state = PG_PROTOCOL_BROKEN;
-    }
+    return conn;
 }
 
 } // anonymous namespace
@@ -355,13 +175,15 @@ static void update_after_response(PostgresConnection* conn, PostgresRequest* req
 class ComplexPostgresTask : public ::WFComplexClientTask<PostgresRequest, PostgresResponse>
 {
 public:
-    ComplexPostgresTask(int retry_max, postgres_callback_t&& callback)
-        : WFComplexClientTask(retry_max, std::move(callback)) {}
-    virtual ~ComplexPostgresTask() {
-        if (owns_ssl_ctx_ && my_ssl_ctx_) {
-            SSL_CTX_free(my_ssl_ctx_);
-        }
+    ComplexPostgresTask(int retry_max, postgres_callback_t&& callback,
+                        std::shared_ptr<const PostgresConfig> config,
+                        std::shared_ptr<SessionState> session, bool cancel)
+        : WFComplexClientTask(retry_max, std::move(callback)), config_(std::move(config)),
+          session_(std::move(session)), cancel_(cancel) {}
+    ~ComplexPostgresTask() override {
+        release_operation();
         delete startup_req_;
+        delete scram_req_;
         delete ssl_req_;
         delete ssl_handshaker_;
         delete startup_resp_;
@@ -377,147 +199,229 @@ protected:
     virtual bool init_success() override;
     virtual bool finish_once() override;
     virtual void handle(int state, int error) override;
-    virtual ::WFConnection *get_connection() const override;
 public:
-    void set_my_ssl_ctx(SSL_CTX *ctx) {
-        if (my_ssl_ctx_ == ctx) return;
-        if (owns_ssl_ctx_ && my_ssl_ctx_) {
-            SSL_CTX_free(my_ssl_ctx_);
-        }
-        my_ssl_ctx_ = ctx;
-        owns_ssl_ctx_ = false;
+    void reject_uninitialized() {
+        state = WFT_STATE_TASK_ERROR;
+        error = WFT_ERR_URI_PARSE_FAILED;
     }
-    void set_connection_handle(WFPostgresConnection *connection) { connection_handle_ = connection; }
-    SSL_CTX *get_my_ssl_ctx() const { return my_ssl_ctx_; }
-    const ParsedURI *get_current_uri() const { return &this->uri_; }
-    bool get_backend_credentials(int32_t *pid, std::string *secret) const {
-        auto *wf_conn = this->WFComplexClientTask::get_connection();
-        if (wf_conn) {
-            auto *conn = (PostgresConnection *)wf_conn->get_context();
-            if (conn && conn->backend_pid != 0) {
-                *pid = conn->backend_pid;
-                *secret = conn->backend_secret_data;
-                return true;
+    void init_cancel(const ParsedURI& uri) {
+        sockaddr_storage peer;
+        socklen_t len;
+        {
+            if (!session_) {
+                state = WFT_STATE_TASK_ERROR;
+                error = WFT_ERR_POSTGRES_NO_ACTIVE_QUERY;
+                return;
             }
+            std::lock_guard<std::mutex> lock(session_->mutex);
+            cancel_operation_ = session_->operation;
+            if (!session_->executing || !session_->peer_len) {
+                state = WFT_STATE_TASK_ERROR;
+                error = WFT_ERR_POSTGRES_NO_ACTIVE_QUERY;
+                return;
+            }
+            peer = session_->peer;
+            len = session_->peer_len;
         }
-        auto *resp = (const PostgresResponse *)this->get_resp();
-        if (resp && resp->get_backend_pid() != 0) {
-            *pid = resp->get_backend_pid();
-            *secret = resp->get_backend_secret_data();
-            return true;
-        }
-        return false;
+        uri_ = uri;
+        init(TT_TCP, reinterpret_cast<const sockaddr *>(&peer), len, config_->info + "|cancel");
+    }
+    void configure_keep_alive() {
+        set_keep_alive(cancel_ ? 0 : is_fixed_conn() ? POSTGRES_KEEPALIVE_TRANSACTION : POSTGRES_KEEPALIVE_DEFAULT);
+    }
+    WFPostgresTask *cancel_task(postgres_callback_t cb) {
+        return make_task(uri_, config_, session_, 0, std::move(cb), true);
     }
 
 private:
-    std::string user_;
-    std::string pass_;
-    std::string db_;
-    std::map<std::string, std::string> startup_params_;
+    int handle_auth_keep_alive(::WFConnection *wf_conn, ConnectionState *conn);
+    void release_operation();
+    bool begin_request(ConnectionState *conn);
+    std::shared_ptr<const PostgresConfig> config_;
+    std::shared_ptr<SessionState> session_;
+    bool cancel_;
+    bool admitted_ = false;
+    uint64_t cancel_operation_ = 0;
     bool is_user_request_ = true;
-    WFPostgresConnection *connection_handle_ = nullptr;
     bool user_request_started_ = false;
-    bool is_ssl_ = false;
-    bool verify_full_ = false;
-    bool owns_ssl_ctx_ = false;
-    SSL_CTX *my_ssl_ctx_{nullptr};
+    PostgresAuthResult auth_result_;
+    std::unique_ptr<::protocol::SSLWrapper> out_wrapper_;
+    std::unique_ptr<::protocol::SSLWrapper> in_wrapper_;
     PostgresRequest *startup_req_{nullptr};
+    PostgresSASLResponse *scram_req_{nullptr};
     PostgresSSLRequest *ssl_req_{nullptr};
     ::protocol::SSLHandshaker *ssl_handshaker_{nullptr};
     PostgresResponse *startup_resp_{nullptr};
     PostgresSSLResponse *ssl_resp_{nullptr};
-    uint32_t target_protocol_version_ = 196610; // Default 3.2
 };
 
 bool ComplexPostgresTask::check_request()
 {
+    if (admitted_) return true;
+    std::lock_guard<std::mutex> lock(session_->mutex);
+    if (cancel_) {
+        if (!session_->executing || cancel_operation_ != session_->operation || !session_->pid || session_->secret.empty()) {
+            state = WFT_STATE_TASK_ERROR;
+            error = WFT_ERR_POSTGRES_NO_ACTIVE_QUERY;
+            return false;
+        }
+        req.set_cancel(session_->pid, session_->secret);
+        ++session_->pending_cancels;
+    } else {
+        if (session_->busy || session_->pending_cancels) {
+            state = WFT_STATE_TASK_ERROR;
+            error = WFT_ERR_POSTGRES_BUSY;
+            return false;
+        }
+        if (!req.is_disconnect() && (session_->continuity == Continuity::Unknown ||
+                                     session_->continuity == Continuity::Failed)) {
+            state = WFT_STATE_SYS_ERROR;
+            error = ECONNRESET;
+            disable_retry();
+            return false;
+        }
+        if (req.kind() == PostgresRequest::Kind::CopyData) {
+            state = WFT_STATE_SYS_ERROR;
+            error = EINVAL;
+            disable_retry();
+            return false;
+        }
+        if (req.is_wait_notification() && session_->pending && !session_->pending->empty()) {
+            resp.notifications_.push_back(std::move(session_->pending->front()));
+            session_->pending->pop_front();
+            resp.set_backend_pid(session_->pid);
+            resp.transaction_state_ = session_->transaction;
+            state = WFT_STATE_SUCCESS;
+            return false;
+        }
+        session_->busy = true;
+        ++session_->operation;
+    }
+    admitted_ = true;
+    return true;
+}
+
+void ComplexPostgresTask::release_operation() {
+    if (!admitted_) return;
+    std::lock_guard<std::mutex> lock(session_->mutex);
+    if (cancel_) --session_->pending_cancels;
+    else {
+        session_->executing = false;
+        session_->busy = false;
+    }
+    admitted_ = false;
+}
+
+bool ComplexPostgresTask::begin_request(ConnectionState *conn) {
+    std::lock_guard<std::mutex> lock(session_->mutex);
+    if (cancel_) {
+        if (!session_->executing || session_->operation != cancel_operation_) {
+            auth_result_.fail(WFT_ERR_POSTGRES_NO_ACTIVE_QUERY);
+            errno = ECANCELED;
+            return false;
+        }
+        return true;
+    }
+    if (req.is_disconnect()) return true;
+    const bool same = session_->physical_id == conn->id;
+    const bool copy = session_->continuity == Continuity::Copy;
+    if (!same && (copy || req.is_wait_notification() || req.is_copy() ||
+                  session_->continuity == Continuity::Transaction)) {
+        session_->continuity = Continuity::Unknown;
+        errno = ECONNRESET;
+        return false;
+    }
+    if (copy != req.is_copy()) {
+        if (copy) session_->continuity = Continuity::Unknown;
+        errno = EPROTO;
+        return false;
+    }
+    session_->peer_len = sizeof(session_->peer);
+    if (get_peer_addr(reinterpret_cast<sockaddr *>(&session_->peer), &session_->peer_len) < 0)
+        session_->peer_len = 0;
+    if (!same) session_->pending.reset();
+    session_->physical_id = conn->id;
+    session_->pid = conn->backend_pid;
+    session_->secret = conn->backend_secret_data;
+    session_->executing = true;
     return true;
 }
 
 CommMessageOut *ComplexPostgresTask::message_out()
 {
-    PostgresRequest *req;
     is_user_request_ = false;
+    auth_result_ = PostgresAuthResult();
     auto *wf_conn = this->WFComplexClientTask::get_connection();
-    auto *conn = (PostgresConnection *)(wf_conn ? wf_conn->get_context() : nullptr);
-
-    // ==========================================
-    // 1. Connection State (Startup & SSL)
-    // ==========================================
-    if (this->get_seq() == 0 && !this->get_req()->is_cancel() && (!conn || (is_ssl_ && conn->state < 3))) {
-        if (is_ssl_) {
-            if (!ssl_req_) ssl_req_ = new PostgresSSLRequest();
-            return ssl_req_;
-        } else {
-            if (!startup_req_) {
-                startup_req_ = new PostgresRequest();
-                startup_req_->set_is_startup(true);
-                startup_req_->set_protocol_version(target_protocol_version_);
-                startup_req_->set_auth(user_, db_, pass_);
-                startup_req_->set_startup_params(startup_params_);
-            }
-            return startup_req_;
-        }
+    auto *conn = static_cast<ConnectionState *>(wf_conn->get_context());
+    if (!conn && config_->ssl) {
+        if (!ssl_req_) ssl_req_ = new PostgresSSLRequest();
+        return ssl_req_;
     }
-
-    if (is_ssl_ && conn && conn->state == 1) { // Handshake
-        if (!ssl_handshaker_) ssl_handshaker_ = new ::protocol::SSLHandshaker(conn->ssl);
+    if (conn && conn->state == PG_CONN_STATE_SSL_HANDSHAKE) {
+        delete ssl_handshaker_;
+        ssl_handshaker_ = new ::protocol::SSLHandshaker(conn->ssl);
         return ssl_handshaker_;
-    } else if (is_ssl_ && conn && conn->state == 2) { // SSL Startup
+    }
+    if (!cancel_ && (!conn || (conn->state == PG_CONN_STATE_STARTUP && !conn->auth_continuation))) {
         if (!startup_req_) {
             startup_req_ = new PostgresRequest();
-            startup_req_->set_is_startup(true);
-            startup_req_->set_protocol_version(target_protocol_version_);
-            startup_req_->set_auth(user_, db_, pass_);
-            startup_req_->set_startup_params(startup_params_);
+            startup_req_->set_startup(config_->user, config_->db, config_->protocol_version, config_->startup_params);
         }
-        return wrap_ssl(conn, startup_req_);
+        if (conn && conn->ssl) return wrap_ssl_slot(out_wrapper_, conn->ssl, startup_req_);
+        return startup_req_;
+    } else if (conn && conn->auth_continuation) {
+        std::string client_final_message = conn->auth_continuation->prepare_client_final();
+        if (client_final_message.empty()) {
+            conn->auth_continuation.reset();
+            auth_result_.fail(WFT_ERR_POSTGRES_AUTH_FAILED);
+            errno = EACCES;
+            return nullptr;
+        }
+
+        if (!scram_req_) scram_req_ = new PostgresSASLResponse();
+        scram_req_->set_payload(client_final_message);
+        if (conn->ssl) {
+            return wrap_ssl_slot(out_wrapper_, conn->ssl, scram_req_);
+        }
+        return scram_req_;
+    } else if (!cancel_ && conn && conn->state < PG_CONN_STATE_READY) {
+        auth_result_.fail(WFT_ERR_POSTGRES_PROTOCOL_ERROR);
+        errno = EPROTO;
+        return nullptr;
     }
 
-    req = this->get_req();
-    int error_code = 0;
     is_user_request_ = true;
-    auto *target = (RouteManager::RouteTarget *)this->target;
-    bool allow_idle_reconnect = !req->is_wait_notification() && !req->is_copy();
-    if (!req->is_disconnect() &&
-        !check_reconnect_guard(this->is_fixed_conn(), allow_idle_reconnect, target, conn, error_code)) {
-        errno = error_code;
-        return nullptr;
-    }
-    if (!validate_request(conn, req, error_code)) {
-        errno = error_code;
-        return nullptr;
-    }
+    if (!cancel_ && !req.is_disconnect() && prepare) prepare(this);
+    resp.notify_mode_ = req.is_wait_notification();
+    disable_retry();
+    if (!begin_request(conn)) return nullptr;
     user_request_started_ = true;
-    if (this->is_fixed_conn() && target && !req->is_cancel() && !req->is_disconnect())
-        target->state = PG_CONTINUITY_UNKNOWN;
-    
-    if (conn && conn->ssl) {
-        return wrap_ssl(conn, req);
-    }
-    return req;
+    if (conn && conn->ssl) return wrap_ssl_slot(out_wrapper_, conn->ssl, &req);
+    return &req;
 }
 
 CommMessageIn *ComplexPostgresTask::message_in()
 {
     auto *wf_conn = this->WFComplexClientTask::get_connection();
-    auto *conn = (PostgresConnection *)(wf_conn ? wf_conn->get_context() : nullptr);
+    auto *conn = (ConnectionState *)(wf_conn ? wf_conn->get_context() : nullptr);
 
     if (!is_user_request_) {
-        if (is_ssl_ && (!conn || conn->state == 0)) {
+        if (config_->ssl && (!conn || conn->state == PG_CONN_STATE_INIT)) {
             if (!ssl_resp_) ssl_resp_ = new PostgresSSLResponse();
             return ssl_resp_;
-        } else if (conn && conn->state == 1) {
+        } else if (conn && conn->state == PG_CONN_STATE_SSL_HANDSHAKE) {
             return ssl_handshaker_;
         } else {
             if (!startup_resp_) {
                 startup_resp_ = new PostgresResponse();
-                startup_resp_->clear_buffer();
-                startup_resp_->set_auth(user_, pass_);
-                startup_resp_->set_is_startup(true);
             }
+            startup_resp_->clear_buffer();
+            startup_resp_->set_auth(config_->user, config_->pass);
+            startup_resp_->set_is_startup(true);
+            startup_resp_->set_auth_continuation(conn && conn->auth_continuation ?
+                std::move(conn->auth_continuation) : std::unique_ptr<PostgresAuth>(new PostgresAuth()));
             if (conn && conn->ssl) {
-                return (CommMessageIn*)wrap_ssl(conn, startup_resp_);
+                return (CommMessageIn*)wrap_ssl_slot(in_wrapper_, conn->ssl, startup_resp_);
             }
             return startup_resp_;
         }
@@ -525,263 +429,225 @@ CommMessageIn *ComplexPostgresTask::message_in()
 
     PostgresResponse *resp = this->get_resp();
     resp->clear_buffer();
-    resp->set_auth(user_, pass_);
     resp->set_is_startup(false);
     
-    if (is_ssl_ && conn && conn->ssl) {
-        return (CommMessageIn*)wrap_ssl(conn, resp);
+    if (config_->ssl && conn && conn->ssl) {
+        return (CommMessageIn*)wrap_ssl_slot(in_wrapper_, conn->ssl, resp);
     }
     return resp;
 }
 
+int ComplexPostgresTask::handle_auth_keep_alive(::WFConnection *wf_conn, ConnectionState *conn)
+{
+    if (this->get_seq() == 0 && config_->ssl) {
+        int state = WFT_STATE_SUCCESS;
+        int error = 0;
+        if (handle_starttls_transition(config_->ssl_ctx.get(), ssl_resp_, config_->verify_full, uri_,
+                                      conn, state, error, wf_conn)) {
+            auth_result_.fail(error);
+            return 0;
+        }
+        return POSTGRES_KEEPALIVE_DEFAULT;
+    }
+
+    if (config_->ssl && conn && conn->state == PG_CONN_STATE_SSL_HANDSHAKE) {
+        conn->state = PG_CONN_STATE_STARTUP;
+        return POSTGRES_KEEPALIVE_DEFAULT;
+    }
+
+    if (!startup_resp_) {
+        auth_result_.fail(WFT_ERR_POSTGRES_PROTOCOL_ERROR);
+        return 0;
+    }
+
+    std::unique_ptr<PostgresAuth> continuation = startup_resp_->take_auth_continuation();
+    if (startup_resp_->is_error()) {
+        int error = startup_resp_->get_internal_error();
+        if (!error) {
+            const std::string& sql_state = startup_resp_->get_sql_state();
+            error = sql_state == "28P01" || sql_state == "28000" ?
+                WFT_ERR_POSTGRES_AUTH_FAILED : WFT_ERR_POSTGRES_PROTOCOL_ERROR;
+        }
+        auth_result_.fail(error);
+        return 0;
+    }
+
+    if (startup_resp_->get_negotiated_protocol_version() != 0 &&
+        (startup_resp_->get_negotiated_protocol_version() >> 16) != 3) {
+        auth_result_.fail(WFT_ERR_POSTGRES_PROTOCOL_NOT_SUPPORTED);
+        return 0;
+    }
+
+    if (!continuation) {
+        auth_result_.fail(WFT_ERR_POSTGRES_PROTOCOL_ERROR);
+        return 0;
+    }
+
+    if (continuation->outcome() == PostgresAuth::Outcome::Continue) {
+        ensure_postgres_connection(conn, wf_conn);
+        conn->auth_continuation = std::move(continuation);
+        conn->state = PG_CONN_STATE_STARTUP;
+        return POSTGRES_KEEPALIVE_DEFAULT;
+    }
+
+    if (continuation->outcome() != PostgresAuth::Outcome::Complete || !startup_resp_->ready_for_query_) {
+        auth_result_.fail(WFT_ERR_POSTGRES_AUTH_FAILED);
+        return 0;
+    }
+
+    ensure_postgres_connection(conn, wf_conn);
+    conn->backend_pid = startup_resp_->get_backend_pid();
+    conn->backend_secret = startup_resp_->get_backend_secret_key();
+    conn->backend_secret_data = startup_resp_->get_backend_secret_data();
+    conn->state = PG_CONN_STATE_READY;
+    return POSTGRES_KEEPALIVE_DEFAULT;
+}
+
 int ComplexPostgresTask::keep_alive_timeout()
 {
-    if (this->state != WFT_STATE_SUCCESS)
-        return 0;
-
     if (!is_user_request_) {
-        return POSTGRES_KEEPALIVE_DEFAULT; // Keep connection alive during authentication
+        auto *wf_conn = this->WFComplexClientTask::get_connection();
+        auto *conn = (ConnectionState *)(wf_conn ? wf_conn->get_context() : nullptr);
+        return handle_auth_keep_alive(wf_conn, conn);
     }
 
-    if (is_user_request_ && (this->get_req()->is_disconnect() || this->get_req()->is_cancel())) {
+    if (cancel_ || req.is_disconnect()) return 0;
+    auto *conn = static_cast<ConnectionState *>(WFComplexClientTask::get_connection()->get_context());
+    resp.set_backend_pid(conn->backend_pid);
+    resp.set_backend_secret_key(conn->backend_secret);
+    resp.set_backend_secret_data(conn->backend_secret_data);
+    std::lock_guard<std::mutex> lock(session_->mutex);
+    session_->executing = false;
+    if (resp.get_internal_error()) {
+        session_->continuity = Continuity::Unknown;
         return 0;
     }
-
-    auto *resp = (protocol::PostgresResponse *)this->get_resp();
-    char tx_state = resp ? resp->get_transaction_state() : 'I';
-
-    if (tx_state == 'E') {
-        return 0;
+    if (resp.is_copy_in()) {
+        session_->continuity = Continuity::Copy;
+        return is_fixed_conn() ? keep_alive_timeo : 0;
     }
-
-    if (tx_state == 'T' && !this->is_fixed_conn())
-        return 0;
-
-    return this->keep_alive_timeo;
-}
-
-int ComplexPostgresTask::first_timeout()
-{
-    return this->watch_timeo;
-}
-
-bool ComplexPostgresTask::init_success()
-{
-    std::map<std::string, std::string> query_map;
-    
-    if (!uri_.scheme || (strcasecmp(uri_.scheme, "postgres") != 0 && strcasecmp(uri_.scheme, "postgresql") != 0 && strcasecmp(uri_.scheme, "postgresqls") != 0)) {
-        this->state = WFT_STATE_TASK_ERROR;
-        this->error = WFT_ERR_URI_SCHEME_INVALID;
-        return false;
-    }
-
-    parse_query(this->uri_.query, query_map);
-    is_ssl_ = is_ssl_required(this->uri_, query_map);
-    
-    auto sslmode_it = query_map.find("sslmode");
-    if (sslmode_it != query_map.end() && sslmode_it->second == "verify-full" && uri_.host) {
-        verify_full_ = true;
-    }
-
-    extract_auth_info(this->uri_, user_, pass_, db_);
-    extract_startup_params(query_map, startup_params_);
-
-    if (is_ssl_ && !my_ssl_ctx_) {
-        if (!setup_ssl_ctx(my_ssl_ctx_, owns_ssl_ctx_, this->uri_, query_map, false, this->state, this->error)) {
-            return false;
+    if (is_fixed_conn() && !resp.notifications_.empty()) {
+        const size_t delivered = req.is_wait_notification() ? 1 : 0;
+        if (resp.notifications_.size() > delivered) {
+            if (!session_->pending) session_->pending.reset(new std::deque<PostgresNotification>());
+            auto& queue = *session_->pending;
+            if (resp.notifications_.size() - delivered > 1024 - queue.size()) {
+                resp.reject_stream(WFT_ERR_POSTGRES_RESPONSE_TOO_LARGE, "Notification backlog exceeded");
+                session_->continuity = Continuity::Unknown;
+                return 0;
+            }
+            for (size_t i = delivered; i < resp.notifications_.size(); ++i)
+                queue.emplace_back(std::move(resp.notifications_[i]));
+            resp.notifications_.resize(delivered);
+        }
+        if (req.is_wait_notification()) {
+            resp.transaction_state_ = session_->transaction;
+            return keep_alive_timeo;
         }
     }
-
-    std::string info = std::string(is_ssl_ ? "postgresqls" : "postgres") + "|user:" + user_ + "|pass:" + pass_ + "|db:" + db_;
-    if (uri_.host) info += "|host:" + std::string(uri_.host);
-    if (uri_.port) info += "|port:" + std::string(uri_.port);
-
-    if (query_map.count("application_name")) info += "|application_name:" + query_map["application_name"];
-    if (query_map.count("options")) info += "|options:" + query_map["options"];
-    if (query_map.count("sslmode")) info += "|sslmode:" + query_map["sslmode"];
-    if (query_map.count("cancel")) info += "|cancel:1";
-
-    auto transaction_it = query_map.find("transaction");
-    if (transaction_it != query_map.end()) {
-        this->set_fixed_addr(true);
-        this->set_fixed_conn(true);
-        info += "|txn:" + transaction_it->second;
+    if (!resp.ready_for_query_) {
+        session_->continuity = Continuity::Unknown;
+        return 0;
     }
+    session_->transaction = resp.get_transaction_state();
+    if (session_->transaction == 'E') {
+        session_->continuity = Continuity::Failed;
+        session_->failure = resp.get_error();
+        return 0;
+    }
+    if (session_->transaction == 'T') {
+        session_->continuity = Continuity::Transaction;
+        return is_fixed_conn() ? keep_alive_timeo : 0;
+    }
+    session_->continuity = Continuity::Idle;
+    return session_->pending_cancels && !is_fixed_conn() ? 0 : keep_alive_timeo;
+}
 
-    this->WFComplexClientTask::set_info(info);
+int ComplexPostgresTask::first_timeout() { return watch_timeo; }
+
+bool ComplexPostgresTask::init_success() {
+    if (!config_) config_ = PostgresConfig::create(uri_, nullptr, error);
+    if (!config_) {
+        state = WFT_STATE_TASK_ERROR;
+        return false;
+    }
+    if (!session_) session_ = config_->fixed ? SessionState::acquire(config_->info) : std::make_shared<SessionState>();
+    if (!cancel_) {
+        set_fixed_addr(config_->fixed);
+        set_fixed_conn(config_->fixed);
+        set_info(config_->info);
+    }
     return true;
 }
 
-bool ComplexPostgresTask::finish_once()
-{
-
-    if (this->state != WFT_STATE_SUCCESS) {
-        return true;
+bool ComplexPostgresTask::finish_once() {
+    if (auth_result_.outcome == PostgresAuthResult::Outcome::Failed) {
+        state = WFT_STATE_TASK_ERROR;
+        error = auth_result_.error;
+        disable_retry();
+        if (startup_resp_ && startup_resp_->is_error()) resp = std::move(*startup_resp_);
     }
-
-    auto *wf_conn = this->WFComplexClientTask::get_connection();
-    auto *conn = (PostgresConnection *)(wf_conn ? wf_conn->get_context() : nullptr);
-
-    if (this->get_seq() == 0 && is_ssl_) {
-        return handle_starttls_transition(this->get_my_ssl_ctx(), ssl_resp_, verify_full_, uri_, conn, this->state, this->error, wf_conn);
-    }
-
-    if (is_ssl_ && conn && conn->state == 1) { 
-        conn->state = 2; 
-        return false;
-    }
-
-    if (is_ssl_ && conn && conn->state == 2) {
-        return handle_startup_auth_completion(startup_resp_, conn, is_user_request_, this->state, this->error, wf_conn);
-    }
-
-    if (!is_user_request_) {
-        return handle_startup_auth_completion(startup_resp_, conn, is_user_request_, this->state, this->error, wf_conn);
-    }
-
-    return true; 
+    if (state == WFT_STATE_SUCCESS && !is_user_request_) return false;
+    if (state == WFT_STATE_SYS_ERROR && error != ECONNRESET && error != ETIMEDOUT &&
+        error != ECONNREFUSED && error != EPIPE && error != EHOSTUNREACH && error != ENETUNREACH)
+        disable_retry();
+    if (state != WFT_STATE_SYS_ERROR || retry_times_ >= retry_max_) release_operation();
+    return true;
 }
 
-void ComplexPostgresTask::handle(int state, int error)
-{
-    bool expected_disconnect = (this->get_req()->is_disconnect() || this->get_req()->is_cancel());
-    if (expected_disconnect && state == WFT_STATE_SYS_ERROR && (error == ECONNRESET || error == 0)) {
+void ComplexPostgresTask::handle(int state, int error) {
+    if (user_request_started_ && (cancel_ || req.is_disconnect()) && state == WFT_STATE_SYS_ERROR &&
+        (error == ECONNRESET || error == 0 || error == -SSL_ERROR_ZERO_RETURN)) {
         state = WFT_STATE_SUCCESS;
         error = 0;
     }
-
-    if (state == WFT_STATE_SUCCESS && this->get_resp()->is_error()) {
-        int internal_err = this->get_resp()->get_internal_error();
-        if (internal_err != 0) {
-            state = WFT_STATE_TASK_ERROR;
-            error = internal_err;
+    if (user_request_started_ && !cancel_) {
+        std::lock_guard<std::mutex> lock(session_->mutex);
+        if (req.is_disconnect() && state == WFT_STATE_SUCCESS) session_->reset();
+        else if (state != WFT_STATE_SUCCESS && session_->executing) {
+            session_->executing = false;
+            session_->continuity = Continuity::Unknown;
+            session_->pid = 0;
+            session_->secret.clear();
         }
     }
-
-    auto *wf_conn = this->WFComplexClientTask::get_connection();
-    auto *conn = (PostgresConnection *)(wf_conn ? wf_conn->get_context() : nullptr);
-    if (is_user_request_)
-        update_after_response(conn, this->get_req(), this->get_resp(), state);
-
-    if (is_user_request_ && this->is_fixed_conn() && this->target) {
-        auto *target = (RouteManager::RouteTarget *)this->target;
-        auto *resp = this->get_resp();
-        if (this->get_req()->is_disconnect() && state == WFT_STATE_SUCCESS) {
-            target->state = PG_CONTINUITY_NEW;
-            if (connection_handle_) {
-                connection_handle_->last_tx_state_ = 'I';
-                connection_handle_->backend_pid_ = 0;
-                connection_handle_->backend_secret_data_.clear();
-            }
-        } else if (user_request_started_ && state == WFT_STATE_SUCCESS) {
-            target->state = resp->ready_for_query_ ? resp->get_transaction_state() : PG_CONTINUITY_UNKNOWN;
-            if (connection_handle_) {
-                if (resp->ready_for_query_)
-                    connection_handle_->last_tx_state_ = resp->get_transaction_state();
-                connection_handle_->backend_pid_ = resp->get_backend_pid();
-                connection_handle_->backend_secret_data_ = resp->get_backend_secret_data();
-            }
-        } else if (user_request_started_ && connection_handle_) {
-            connection_handle_->backend_pid_ = 0;
-            connection_handle_->backend_secret_data_.clear();
-        }
+    if (state == WFT_STATE_SUCCESS && resp.get_internal_error()) {
+        state = WFT_STATE_TASK_ERROR;
+        error = resp.get_internal_error();
     }
-
-    ::WFComplexClientTask<PostgresRequest, PostgresResponse>::handle(state, error);
+    WFComplexClientTask::handle(state, error);
 }
 
-WFConnection *ComplexPostgresTask::get_connection() const
-{
-    return this->WFComplexClientTask::get_connection();
-}
-
-void postgres_task_set_ssl_ctx(WFPostgresTask *task, void *ssl_ctx)
-{
-    ((ComplexPostgresTask *)task)->set_my_ssl_ctx((SSL_CTX *)ssl_ctx);
-}
-
-void postgres_task_set_connection_handle(WFPostgresTask *task, WFPostgresConnection *connection)
-{
-    ((ComplexPostgresTask *)task)->set_connection_handle(connection);
+WFPostgresTask *make_task(const ParsedURI& uri, std::shared_ptr<const PostgresConfig> config,
+                          std::shared_ptr<SessionState> session, int retry_max,
+                          postgres_callback_t callback, bool cancel) {
+    auto *task = new ComplexPostgresTask(retry_max, std::move(callback), std::move(config),
+                                         std::move(session), cancel);
+    if (cancel) task->init_cancel(uri);
+    else if (uri.state == URI_STATE_INIT) task->reject_uninitialized();
+    else if (uri.state == URI_STATE_SUCCESS && !uri.port) {
+        ParsedURI with_port(uri);
+        with_port.port = strdup("5432");
+        task->init(std::move(with_port));
+    } else task->init(uri);
+    task->configure_keep_alive();
+    return task;
 }
 
 } // namespace protocol
 
-WFPostgresTask *WFPostgresTaskFactory::create_postgres_task(const std::string& url,
-                                                                      int retry_max,
-                                                                      postgres_callback_t callback)
-{
-    auto *task = new protocol::ComplexPostgresTask(retry_max, std::move(callback));
-    ::ParsedURI uri;
-    ::URIParser::parse(url, uri);
-    task->init(std::move(uri));
-    if (task->is_fixed_conn())
-        task->set_keep_alive(POSTGRES_KEEPALIVE_TRANSACTION);
-    else
-        task->set_keep_alive(POSTGRES_KEEPALIVE_DEFAULT);
-    return task;
+WFPostgresTask *WFPostgresTaskFactory::create_postgres_task(const std::string& url, int retry_max, postgres_callback_t cb) {
+    ParsedURI uri;
+    URIParser::parse(url, uri);
+    return create_postgres_task(uri, retry_max, std::move(cb));
 }
 
-WFPostgresTask *WFPostgresTaskFactory::create_postgres_task(const ::ParsedURI& uri,
-                                                                      int retry_max,
-                                                                      postgres_callback_t callback)
-{
-    auto *task = new protocol::ComplexPostgresTask(retry_max, std::move(callback));
-    task->init(uri);
-    if (task->is_fixed_conn())
-        task->set_keep_alive(POSTGRES_KEEPALIVE_TRANSACTION);
-    else
-        task->set_keep_alive(POSTGRES_KEEPALIVE_DEFAULT);
-    return task;
+WFPostgresTask *WFPostgresTaskFactory::create_postgres_task(const ParsedURI& uri, int retry_max, postgres_callback_t cb) {
+    return protocol::make_task(uri, nullptr, nullptr, retry_max, std::move(cb));
 }
 
-WFPostgresTask *WFPostgresTaskFactory::create_cancel_task(WFPostgresTask *query_task,
-                                                          postgres_callback_t callback)
-{
-    if (!query_task) return nullptr;
-    auto *complex_task = (protocol::ComplexPostgresTask *)query_task;
-    int32_t pid = 0;
-    std::string secret;
-    complex_task->get_backend_credentials(&pid, &secret);
-    const ParsedURI *uri = complex_task->get_current_uri();
-    if (!uri) return nullptr;
-
-    return create_cancel_task(*uri, pid, secret, 0, std::move(callback));
-}
-
-WFPostgresTask *WFPostgresTaskFactory::create_cancel_task(const ParsedURI& uri,
-                                                          int32_t pid,
-                                                          const std::string& secret_data,
-                                                          int retry_max,
-                                                          postgres_callback_t callback)
-{
-    ParsedURI cancel_uri;
-    cancel_uri = uri;
-    std::string query;
-    if (uri.query) {
-        query = uri.query;
-        query += "&cancel=1";
-    } else {
-        query = "cancel=1";
-    }
-    free(cancel_uri.query);
-    cancel_uri.query = strdup(query.c_str());
-
-    WFPostgresTask *task = create_postgres_task(cancel_uri, retry_max, std::move(callback));
-    task->get_req()->set_cancel(pid, secret_data);
-    task->set_keep_alive(0);
-    return task;
-}
-
-WFPostgresTask *WFPostgresTaskFactory::create_disconnect_task(
-    const ParsedURI& uri,
-    int retry_max,
-    postgres_callback_t callback)
-{
-    WFPostgresTask *task = create_postgres_task(uri, retry_max, std::move(callback));
-    task->get_req()->set_is_disconnect(true);
-    task->set_keep_alive(0);
-    return task;
+WFPostgresTask *WFPostgresTaskFactory::create_cancel_task(WFPostgresTask *task, postgres_callback_t cb) {
+    return task ? static_cast<protocol::ComplexPostgresTask *>(task)->cancel_task(std::move(cb)) : nullptr;
 }
 
 } // namespace wfpg

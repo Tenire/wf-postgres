@@ -4,6 +4,7 @@
 #include <string>
 #include <vector>
 #include <map>
+#include <utility>
 #include "workflow/ProtocolMessage.h"
 #include "PostgresTypes.h"
 #include "PostgresValue.h"
@@ -18,29 +19,43 @@ public:
     PostgresRequest() = default;
     virtual ~PostgresRequest() = default;
 
+    enum class Kind {
+        Query, Extended, Startup, Disconnect, Cancel,
+        CopyData, CopyDone, CopyFail, WaitNotification
+    };
+
+    Kind kind() const { return kind_; }
+
     // Public User API
-    void set_query(const std::string& query) { query_ = query; }
+    void set_query(const std::string& query) {
+        set_kind(Kind::Query);
+        query_ = query;
+        params_.clear();
+    }
     const std::string& get_query() const { return query_; }
     void set_query(const std::string& query, const std::vector<std::string>& params) {
+        set_kind(Kind::Extended);
         query_ = query;
         params_.clear();
         for (const auto& p : params) params_.push_back(PostgresParameter(p));
-        has_params_ = true;
     }
-    
+
     void set_query(const std::string& query, const std::vector<PostgresParameter>& params) {
+        set_kind(Kind::Extended);
         query_ = query;
         params_ = params;
-        has_params_ = true;
+    }
+    void set_query(const std::string& query, std::vector<PostgresParameter>&& params) {
+        set_kind(Kind::Extended);
+        query_ = query;
+        params_ = std::move(params);
     }
     template <typename T, typename... Args>
     void set_query(const std::string& query, const T& first, const Args&... rest) {
-        query_ = query;
-        params_ = bind_params(first, rest...);
-        has_params_ = true;
+        set_query(query, bind_params(first, rest...));
     }
 
-    bool has_params() const { return has_params_; }
+    bool has_params() const { return kind_ == Kind::Extended; }
     const std::vector<PostgresParameter>& get_params() const { return params_; }
 
     void set_statement_name(const std::string& name) { statement_name_ = name; }
@@ -55,61 +70,56 @@ public:
     int get_result_format() const { return result_format_; }
 
     void set_copy_data(const std::string& data, bool is_done = false) {
-        is_copy_ = true;
-        copy_data_ = data;
-        copy_done_ = is_done;
+        set_kind(Kind::CopyData);
+        if (!is_done || !data.empty()) append_copy_data(data);
+        if (is_done) finish_copy();
     }
+    bool append_copy_data(const std::string& data);
+    bool finish_copy();
     void set_copy_fail(const std::string& error_msg) {
-        is_copy_ = true;
-        copy_fail_ = true;
+        set_kind(Kind::CopyFail);
         copy_data_ = error_msg;
     }
 
-    void set_wait_notification(bool wait) { wait_notification_ = wait; }
-    bool is_wait_notification() const { return wait_notification_; }
-    bool is_copy() const { return is_copy_; }
-    bool is_copy_done() const { return copy_done_; }
-    bool is_copy_fail() const { return copy_fail_; }
-    bool is_disconnect() const { return is_disconnect_; }
+    void set_wait_notification(bool wait) {
+        if (wait) set_kind(Kind::WaitNotification);
+        else if (is_wait_notification()) set_kind(Kind::Query);
+    }
+    bool is_wait_notification() const { return kind_ == Kind::WaitNotification; }
+    bool is_copy() const {
+        return kind_ == Kind::CopyData || kind_ == Kind::CopyDone || kind_ == Kind::CopyFail;
+    }
+    bool is_copy_done() const { return kind_ == Kind::CopyDone; }
+    bool is_copy_fail() const { return kind_ == Kind::CopyFail; }
+    bool is_disconnect() const { return kind_ == Kind::Disconnect; }
+    bool is_cancel() const { return kind_ == Kind::Cancel; }
 
 protected:
     virtual int encode(struct iovec vectors[], int max) override;
-    virtual int append(const void *buf, size_t *size) override;
 
 private:
     friend class ComplexPostgresTask;
     friend class wfpg::WFPostgresConnection;
     friend class wfpg::WFPostgresTaskFactory;
 
-    // Internal Setters (Hidden from User API)
-    void set_is_startup(bool startup) { is_startup_ = startup; }
-    bool is_startup() const { return is_startup_; }
+    void set_kind(Kind kind);
 
-    void set_is_disconnect(bool disconnect) { is_disconnect_ = disconnect; }
-
-
-    void set_auth(const std::string& user, const std::string& db, const std::string& pass) {
+    void set_startup(const std::string& user, const std::string& db, uint32_t version,
+                     const std::map<std::string, std::string>& params) {
+        set_kind(Kind::Startup);
         user_ = user;
         db_ = db;
-        pass_ = pass;
+        protocol_version_ = version;
+        startup_params_ = params;
     }
-    const std::string& get_user() const { return user_; }
-    const std::string& get_db() const { return db_; }
-    const std::string& get_password() const { return pass_; }
+
+    void set_disconnect() { set_kind(Kind::Disconnect); }
 
     void set_cancel(int32_t pid, const std::string& secret_data) {
-        is_cancel_ = true;
+        set_kind(Kind::Cancel);
         cancel_pid_ = pid;
         cancel_secret_data_ = secret_data;
     }
-    bool is_cancel() const { return is_cancel_; }
-
-
-
-    void set_protocol_version(uint32_t version) { protocol_version_ = version; }
-    uint32_t get_protocol_version() const { return protocol_version_; }
-
-    void set_startup_params(const std::map<std::string, std::string>& params) { startup_params_ = params; }
 
 protected:
     int encode_terminate(struct iovec vectors[]);
@@ -120,14 +130,7 @@ protected:
     int encode_extended_query(struct iovec vectors[]);
 
     std::string buf_;
-    bool is_startup_ = false;
-    bool is_disconnect_ = false;
-    bool is_cancel_ = false;
-    bool is_copy_ = false;
-    bool copy_done_ = false;
-    bool copy_fail_ = false;
-    bool wait_notification_ = false;
-    bool has_params_ = false;
+    Kind kind_ = Kind::Query;
     uint32_t protocol_version_ = 196610; // Default 3.2
     std::map<std::string, std::string> startup_params_;
     int result_format_ = 0; // 0 = text, 1 = binary
@@ -135,13 +138,13 @@ protected:
     std::string cancel_secret_data_;
     bool skip_parse_ = false;
     std::string copy_data_;
+    bool copy_overflow_ = false;
     std::string statement_name_;
     std::string portal_name_;
     std::string query_;
     std::vector<PostgresParameter> params_;
     std::string user_;
     std::string db_;
-    std::string pass_;
 };
 
 } // namespace protocol
